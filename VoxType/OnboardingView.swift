@@ -93,6 +93,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         UserDefaults.standard.set(true, forKey: Self.doneKey)
+        window = nil
     }
 }
 
@@ -108,11 +109,21 @@ final class PermissionMonitor: ObservableObject {
 
     init() {
         refresh()
-        // Neither permission posts a change event, so poll while the window is open.
+    }
+
+    deinit { stop() }
+
+    func start() {
+        refresh()
+        guard timer == nil else { return }
+        // Neither permission posts a change event, so poll only while the window is visible.
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
-    deinit { timer?.invalidate() }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
 
     func refresh() {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -225,8 +236,10 @@ struct OnboardingView: View {
         .padding(24)
         .frame(width: 520)
         .onAppear {
+            perms.start()
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
+        .onDisappear { perms.stop() }
     }
 
     private var modelDetail: String {

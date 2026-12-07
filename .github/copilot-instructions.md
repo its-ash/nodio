@@ -14,6 +14,14 @@ make build
 make run
 ```
 
+## Install
+
+```sh
+make install
+```
+
+Release build, ad hoc signature, copy to `/Applications`, open.
+
 ## Architecture (MVVM, modular)
 
 - `VoxTypeApp.swift` — App entry point, menu bar accessory, session orchestration.

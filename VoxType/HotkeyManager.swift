@@ -97,6 +97,7 @@ final class HotkeyManager {
     }
 
     static func debugLog(_ message: String) {
+        #if DEBUG
         let line = "\(Date()): [Hotkey] \(message)\n"
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("voxtype_debug.log")
         guard let data = line.data(using: .utf8) else { return }
@@ -107,6 +108,7 @@ final class HotkeyManager {
         } else {
             try? data.write(to: path)
         }
+        #endif
     }
 
     // MARK: - Private
@@ -223,8 +225,16 @@ final class HotkeyManager {
             // them correctly.
             pendingRelease?.cancel()
             if pressFired {
-                HotkeyManager.debugLog("fn flag cleared, debouncing before onRelease")
-                confirmReleaseAfterDebounce(confirmationsLeft: 2)
+                if hotkey == .fn {
+                    HotkeyManager.debugLog("fn flag cleared, debouncing before onRelease")
+                    confirmReleaseAfterDebounce(confirmationsLeft: 2)
+                } else {
+                    pendingRelease = nil
+                    fnDown = false
+                    pressFired = false
+                    HotkeyManager.debugLog("hotkey released -> onRelease")
+                    onRelease()
+                }
             } else {
                 fnDown = false
                 pendingRelease = nil

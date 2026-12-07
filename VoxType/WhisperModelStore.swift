@@ -60,6 +60,8 @@ final class WhisperModelStore: NSObject, ObservableObject, URLSessionDownloadDel
     func delete() {
         task?.cancel()
         task = nil
+        session?.invalidateAndCancel()
+        session = nil
         try? FileManager.default.removeItem(at: fileURL)
         try? FileManager.default.removeItem(at: partURL)
         state = .missing
@@ -105,6 +107,8 @@ final class WhisperModelStore: NSObject, ObservableObject, URLSessionDownloadDel
 
     func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError error: Error?) {
         task = nil
+        s.finishTasksAndInvalidate()
+        if session === s { session = nil }
         guard let error else { return }
         if (error as? URLError)?.code == .cancelled { return }
         state = .failed(error.localizedDescription)

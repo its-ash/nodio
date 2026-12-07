@@ -186,7 +186,7 @@ final class AudioRecorder {
     // MARK: - Power Metering
 
     private func startPowerMetering() {
-        powerTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] _ in
+        powerTimer = Timer.scheduledTimer(withTimeInterval: 0.033, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.lock.lock()
             let level = self.latestLevel

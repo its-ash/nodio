@@ -4,37 +4,26 @@ import SwiftUI
 /// Manages the floating, borderless, non-activating `NSPanel` that displays the HUD.
 final class HUDWindowController {
     private var panel: NSPanel?
-
-    private var hostingView: NSHostingView<FloatingHUDView>?
-    private var current: HUDState = .recording {
-        didSet { updateView() }
-    }
-    private var audioLevel: Float = 0 {
-        didSet { updateView() }
-    }
-    private var preview = ""
-    private var message: String?
+    private let model = HUDModel()
     private var hideTimer: Timer?
 
     // MARK: - Public
 
     func show() {
         hideTimer?.invalidate()
-        preview = ""
-        message = nil
-        current = .recording
-        audioLevel = 0
-        if let panel { position(panel) }
+        hideTimer = nil
+        model.preview = ""
+        model.message = nil
+        model.state = .recording
+        model.audioLevel = 0
 
-        if let panel = panel {
+        if let panel {
+            position(panel)
             panel.orderFrontRegardless()
             return
         }
 
-        let view = FloatingHUDView(state: current, audioLevel: audioLevel)
-        let hosting = NSHostingView(rootView: view)
-        hostingView = hosting
-
+        let hosting = NSHostingView(rootView: FloatingHUDView(model: model))
         let panel = VoxHUDPanel(contentRect: NSRect(x: 0, y: 0, width: 120, height: 36),
                                 styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
@@ -53,26 +42,31 @@ final class HUDWindowController {
 
     func hide(after delay: TimeInterval = 0) {
         hideTimer?.invalidate()
-        if delay <= 0 { panel?.orderOut(nil); return }
+        if delay <= 0 {
+            dismissNow()
+            return
+        }
         hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            self?.panel?.orderOut(nil)
+            self?.dismissNow()
         }
     }
 
     func updateAudioLevel(_ level: Float) {
-        audioLevel = level
+        guard abs(level - model.audioLevel) >= 0.015 || (level == 0 && model.audioLevel != 0) else { return }
+        model.audioLevel = level
     }
 
     /// Live transcript tail shown next to the waveform while recording.
     func updatePreview(_ text: String) {
-        preview = text.replacingOccurrences(of: "\n", with: " ")
-        updateView()
+        let flat = text.replacingOccurrences(of: "\n", with: " ")
+        guard flat != model.preview else { return }
+        model.preview = flat
         if let panel { position(panel) }
     }
 
     func updateState(_ state: HUDState, message: String? = nil) {
-        self.message = message
-        current = state
+        model.message = message
+        model.state = state
         // Reposition after state change since frame width differs per state
         DispatchQueue.main.async { [weak self] in
             guard let self, let panel = self.panel else { return }
@@ -82,14 +76,18 @@ final class HUDWindowController {
 
     // MARK: - Private
 
-    private func updateView() {
-        hostingView?.rootView = FloatingHUDView(state: current, audioLevel: audioLevel, preview: preview, message: message)
+    private func dismissNow() {
+        hideTimer = nil
+        panel?.orderOut(nil)
+        model.preview = ""
+        model.message = nil
+        model.audioLevel = 0
     }
 
     private func position(_ panel: NSPanel) {
         guard let screen = NSScreen.main else { return }
         let frame = screen.visibleFrame
-        let size = FloatingHUDView.size(state: current, preview: preview, message: message)
+        let size = FloatingHUDView.size(state: model.state, preview: model.preview, message: model.message)
         // Keep the top edge fixed so the pill grows downward.
         let rect = NSRect(x: frame.midX - size.width / 2, y: frame.maxY - 84 - size.height,
                           width: size.width, height: size.height)

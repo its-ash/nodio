@@ -47,6 +47,14 @@ make build
 make run
 ```
 
+## Install
+
+```sh
+make install
+```
+
+Builds in release mode, signs, stops a running Nodio, copies `Nodio.app` to `/Applications`, and opens it.
+
 ## Deploy
 
 ```sh

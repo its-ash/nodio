@@ -5,14 +5,17 @@ import SwiftUI
 
 // MARK: - Window
 
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     enum Tab: Hashable { case general, models, dictionary, styles, history, stats }
 
     private var window: NSWindow?
     private let models: ModelCenter
     private let selection = TabSelection()
 
-    init(models: ModelCenter) { self.models = models }
+    init(models: ModelCenter) {
+        self.models = models
+        super.init()
+    }
 
     func show(_ tab: Tab = .general) {
         selection.tab = tab
@@ -23,11 +26,16 @@ final class SettingsWindowController {
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             w.setContentSize(NSSize(width: 680, height: 520))
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.center()
             window = w
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
     }
 }
 
@@ -209,7 +217,7 @@ private struct ModelRow: View {
         case .missing: "Not downloaded"
         case .downloading(let p): "Downloading \(Int(p * 100))%"
         case .verifying: "Verifying"
-        case .ready: loaded ? "Loaded" : "Downloaded"
+        case .ready: loaded ? "Loaded in memory" : (selected ? "Ready · standby" : "Downloaded")
         case .failed(let r): "Failed: \(r)"
         }
     }

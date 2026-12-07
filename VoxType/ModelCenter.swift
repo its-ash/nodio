@@ -1,14 +1,13 @@
 import Combine
 import Foundation
 
-/// Owns every model file, keeps the chosen speech model loaded, and
-/// keeps the VAD file present while VAD is on.
+/// Owns every model file, configures the chosen speech model for on-demand loading,
+/// and keeps the VAD file present while VAD is on.
 final class ModelCenter: ObservableObject {
     let stores: [String: WhisperModelStore]
     let vad = WhisperModelStore(file: .vad)
 
     @Published private(set) var loadedID: String?
-    @Published private(set) var loadingID: String?
     @Published private(set) var status = "Model: Not Downloaded"
     @Published private(set) var canRetry = false
 
@@ -29,7 +28,7 @@ final class ModelCenter: ObservableObject {
     }
     @Published private(set) var phase: Phase = .missing
 
-    /// Called once when a model that was downloaded during this run is loaded.
+    /// Called once when a model that was downloaded during this run becomes ready.
     var onReadyAfterDownload: (() -> Void)?
     private var downloadedThisRun = false
 
@@ -45,6 +44,17 @@ final class ModelCenter: ObservableObject {
         }
         vad.onChange = { [weak self] _ in self?.refresh() }
 
+        recognizer.onLoadStateChange = { [weak self] url in
+            guard let self else { return }
+            self.loadedID = url.flatMap { u in self.stores.values.first { $0.fileURL == u }?.file.id }
+        }
+        recognizer.onLoadFailure = { [weak self] url in
+            guard let self, self.active.fileURL == url else { return }
+            self.loadedID = nil
+            self.active.discardAndRetry()
+            self.refresh()
+        }
+
         settings.$modelID.dropFirst().removeDuplicates()
             .sink { [weak self] _ in DispatchQueue.main.async { self?.activate() } }
             .store(in: &bag)
@@ -58,16 +68,31 @@ final class ModelCenter: ObservableObject {
 
     var active: WhisperModelStore { stores[settings.modelID] ?? stores[ModelFile.turbo.id]! }
 
-    var isReady: Bool { recognizer.isReady && loadedID == settings.modelID }
+    var isReady: Bool { active.state == .ready && recognizer.modelURL == active.fileURL }
 
     /// VAD path when VAD is on and its file is ready.
     var vadPath: String? { settings.vad && vad.state == .ready ? vad.fileURL.path : nil }
 
-    /// Main thread. Downloads and loads the chosen model.
+    /// Main thread. Ensures the chosen model is downloaded and configured for on-demand load.
     func activate() {
         if settings.vad { vad.prepare() }
-        if active.state == .ready { load(active) } else { active.prepare() }
+        if active.state == .ready {
+            configureActive()
+        } else {
+            recognizer.configure(modelURL: nil)
+            loadedID = nil
+            active.prepare()
+        }
         refresh()
+    }
+
+    func warmUp() {
+        guard isReady else { return }
+        recognizer.warmUp()
+    }
+
+    func unloadIfIdle() {
+        recognizer.unloadNow()
     }
 
     func retry() {
@@ -78,40 +103,32 @@ final class ModelCenter: ObservableObject {
     /// Deletes a downloaded model. The active model is downloaded again.
     func delete(_ id: String) {
         guard let s = stores[id] else { return }
+        if id == settings.modelID {
+            recognizer.configure(modelURL: nil)
+            loadedID = nil
+        }
         s.delete()
         if id == settings.modelID {
-            loadedID = nil
             activate()
         }
         refresh()
     }
 
-    private func load(_ store: WhisperModelStore) {
-        let id = store.file.id
-        guard loadingID == nil, loadedID != id || !recognizer.isReady else { return }
-        loadingID = id
-        refresh()
-        recognizer.load(modelURL: store.fileURL) { [weak self] ok in
-            guard let self else { return }
-            self.loadingID = nil
-            if ok {
-                self.loadedID = id
-                if self.downloadedThisRun, self.settings.modelID == id {
-                    self.downloadedThisRun = false
-                    self.onReadyAfterDownload?()
-                }
-            } else {
-                self.loadedID = nil
-                store.discardAndRetry()
-            }
-            // The user may have picked another model during the load.
-            if self.settings.modelID != id { self.activate() } else { self.refresh() }
+    private func configureActive() {
+        let store = active
+        guard store.state == .ready else { return }
+        if recognizer.modelURL != store.fileURL {
+            recognizer.configure(modelURL: store.fileURL)
+        }
+        if downloadedThisRun {
+            downloadedThisRun = false
+            onReadyAfterDownload?()
         }
     }
 
     private func refresh() {
         let a = active
-        if a.state == .ready, loadedID != a.file.id, loadingID == nil { load(a) }
+        if a.state == .ready, recognizer.modelURL != a.fileURL { configureActive() }
 
         canRetry = false
         switch a.state {
@@ -122,7 +139,7 @@ final class ModelCenter: ObservableObject {
             status = "Model Download Failed (\(reason)) — Retry"
             canRetry = true
         case .ready:
-            status = loadingID != nil ? "Loading Model…" : "Model: \(a.file.title) · \(settings.language.title)"
+            status = "Model: \(a.file.title) · \(settings.language.title)"
         }
         if case .failed = vad.state, settings.vad {
             status += " · VAD failed"
@@ -136,7 +153,7 @@ final class ModelCenter: ObservableObject {
             phase = .downloading(p)
         case .verifying: phase = .verifying
         case .failed(let r): phase = .failed(r)
-        case .ready: phase = loadedID == a.file.id && loadingID == nil && recognizer.isReady ? .ready : .loading
+        case .ready: phase = recognizer.modelURL == a.fileURL ? .ready : .loading
         }
     }
 }

@@ -58,7 +58,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var session: Session?
     private var bag = Set<AnyCancellable>()
     private var updateTimer: Timer?
+    private var warmUpWork: DispatchWorkItem?
+    private var menuBarIcon: NSImage?
+    private var sleepObserver: NSObjectProtocol?
 
+    private static let warmUpDelay: TimeInterval = 0.18
     private static let sentryDSN = "https://8896ed4a00c858351cad58867d58a0fd@o4512363371692032.ingest.us.sentry.io/4512363378769920"
 
     // MARK: - Launch
@@ -71,6 +75,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             o.environment = "debug"
             #endif
             o.sendDefaultPii = false
+            o.enableAppHangTracking = false
+            o.enableAutoPerformanceTracing = false
         }
         NSApp.setActivationPolicy(.accessory)
         UNUserNotificationCenter.current().delegate = self
@@ -84,6 +90,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         models.activate()
         setupUpdateChecks()
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.models.unloadIfIdle()
+        }
 
         let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         if !OnboardingWindowController.isDone || !micOK || !AXIsProcessTrusted() {
@@ -137,13 +148,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusItem.menu = menu
         rebuildMenu(menu)
 
-        models.$status
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, let menu = self.statusItem.menu else { return }
-                self.rebuildMenu(menu)
-            }
-            .store(in: &bag)
         models.$phase
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -241,10 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func loadMenuBarIcon() -> NSImage? {
+        if let menuBarIcon { return menuBarIcon }
         guard let url = Bundle.main.url(forResource: "mic", withExtension: "svg"),
               let image = NSImage(contentsOf: url) else { return nil }
         image.isTemplate = true
         image.size = NSSize(width: 18, height: 18)
+        menuBarIcon = image
         return image
     }
 
@@ -314,7 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             },
             isSessionActive: { [weak self] in self?.isRecording ?? false },
             onKeyDown: { [weak self] in self?.primeMicrophone() },
-            onKeyCancel: { [weak self] in self?.audioRecorder.cancelPrime() }
+            onKeyCancel: { [weak self] in self?.cancelPrime() }
         )
         hotkeyManager.hotkey = settings.hotkey
         hotkeyManager.handsFreeEnabled = settings.handsFree
@@ -332,10 +338,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // MARK: - Session
 
     /// Opens the mic on hotkey down so speech during the hold threshold is
-    /// kept. Only when a session could start: model ready, mic already allowed.
+    /// kept, and pre-warms the Whisper model after a brief delay (ignoring quick
+    /// taps and shortcuts). Only when a session could start.
     private func primeMicrophone() {
         guard !isRecording, models.isReady, micAuthorized else { return }
         audioRecorder.prime(deviceUID: settings.micUID)
+        warmUpWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.models.warmUp() }
+        warmUpWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.warmUpDelay, execute: work)
+    }
+
+    private func cancelPrime() {
+        warmUpWork?.cancel()
+        warmUpWork = nil
+        audioRecorder.cancelPrime()
     }
 
     private var micAuthorized: Bool {
@@ -356,6 +373,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             return
         }
         isRecording = true
+        warmUpWork?.cancel()
+        warmUpWork = nil
+        models.warmUp()
         debugLog("startRecording called")
 
         requestMicPermission { [weak self] granted in
@@ -405,7 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func stopRecording() {
-        guard isRecording else { audioRecorder.cancelPrime(); return }
+        guard isRecording else { cancelPrime(); return }
         isRecording = false
         debugLog("stopRecording called")
         playFeedback(.stop)
@@ -483,6 +503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func debugLog(_ message: String) {
+        #if DEBUG
         let line = "\(Date()): [App] \(message)\n"
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("voxtype_debug.log")
         guard let data = line.data(using: .utf8) else { return }
@@ -493,5 +514,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         } else {
             try? data.write(to: path)
         }
+        #endif
     }
 }

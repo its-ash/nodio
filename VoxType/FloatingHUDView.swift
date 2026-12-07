@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // MARK: - HUD State
@@ -9,13 +10,17 @@ enum HUDState: Equatable {
     case failed
 }
 
+final class HUDModel: ObservableObject {
+    @Published var state: HUDState = .recording
+    @Published var audioLevel: Float = 0
+    @Published var preview = ""
+    @Published var message: String?
+}
+
 // MARK: - FloatingHUDView
 
 struct FloatingHUDView: View {
-    let state: HUDState
-    let audioLevel: Float
-    var preview: String = ""
-    var message: String?
+    @ObservedObject var model: HUDModel
 
     private static let charWidth: CGFloat = 6
     private static let lineHeight: CGFloat = 14
@@ -41,12 +46,10 @@ struct FloatingHUDView: View {
 
     /// Tail of the preview that fits the box, so the newest words stay visible.
     private var visiblePreview: String {
-        let w = Self.size(state: state, preview: preview, message: message).width - Self.chrome
+        let w = Self.size(state: model.state, preview: model.preview, message: model.message).width - Self.chrome
         let cap = max(1, Int(w / Self.charWidth) * Self.maxLines - 1)
-        return preview.count > cap ? "…" + preview.suffix(cap - 1) : preview
+        return model.preview.count > cap ? "…" + model.preview.suffix(cap - 1) : model.preview
     }
-
-    @State private var animateGradient = false
 
     var body: some View {
         ZStack {
@@ -71,29 +74,24 @@ struct FloatingHUDView: View {
             .padding(.horizontal, 14)
         }
         .frame(width: frameSize.width, height: frameSize.height)
-        .onAppear {
-            withAnimation(.linear(duration: 6).repeatForever(autoreverses: false)) {
-                animateGradient.toggle()
-            }
-        }
     }
 
     private var frameSize: CGSize {
-        Self.size(state: state, preview: preview, message: message)
+        Self.size(state: model.state, preview: model.preview, message: model.message)
     }
 
     // MARK: - Subviews
 
     @ViewBuilder private var iconView: some View {
-        switch state {
+        switch model.state {
         case .recording:
             HStack(spacing: 2) {
-                ForEach(0..<(preview.isEmpty ? 14 : 8), id: \.self) { i in
-                    WaveBar(index: i, level: audioLevel)
+                ForEach(0..<(model.preview.isEmpty ? 14 : 8), id: \.self) { i in
+                    WaveBar(index: i, level: model.audioLevel)
                 }
             }
-            .frame(width: preview.isEmpty ? 90 : 50, height: 24)
-            .animation(.easeOut(duration: 0.08), value: audioLevel)
+            .frame(width: model.preview.isEmpty ? 90 : 50, height: 24)
+            .animation(.easeOut(duration: 0.08), value: model.audioLevel)
         case .transcribing:
             ProgressView()
                 .tint(.white)
@@ -111,9 +109,9 @@ struct FloatingHUDView: View {
     }
 
     @ViewBuilder private var content: some View {
-        switch state {
+        switch model.state {
         case .recording:
-            if !preview.isEmpty {
+            if !model.preview.isEmpty {
                 Text(visiblePreview)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.white.opacity(0.9))
@@ -130,7 +128,7 @@ struct FloatingHUDView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white)
         case .failed:
-            Text(message ?? "Didn't catch that")
+            Text(model.message ?? "Didn't catch that")
                 .lineLimit(1)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white)
@@ -140,7 +138,7 @@ struct FloatingHUDView: View {
     // MARK: - Helpers
 
     private var gradientColors: [Color] {
-        switch state {
+        switch model.state {
         case .recording: return [.purple, .pink, .orange]
         case .transcribing: return [.blue, .cyan]
         case .done: return [.green, .teal]
@@ -155,17 +153,13 @@ private struct WaveBar: View {
     let index: Int
     let level: Float
 
-    @State private var idleOffset: CGFloat = 0
-
     var body: some View {
         let base: CGFloat = 3
         let maxExtra: CGFloat = 20
-        // Vary height per bar for organic look
         let variation = 0.3 + 0.7 * abs(sin(Double(index) * 0.8))
         let height = base + maxExtra * CGFloat(level) * variation
         return RoundedRectangle(cornerRadius: 1, style: .continuous)
             .fill(.white)
             .frame(width: 2, height: max(base, height))
-            .animation(.easeOut(duration: 0.08), value: level)
     }
 }

@@ -281,6 +281,7 @@ final class TextInjector {
     /// build via `log stream`. Write diagnostics straight to a file instead
     /// so injection failures can be root-caused during development.
     private func debugLog(_ message: String) {
+        #if DEBUG
         let line = "\(Date()): \(message)\n"
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("voxtype_debug.log")
         if let data = line.data(using: .utf8) {
@@ -292,6 +293,7 @@ final class TextInjector {
                 try? data.write(to: path)
             }
         }
+        #endif
     }
 
     // MARK: - Focus Detection

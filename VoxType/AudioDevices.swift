@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Combine
 import CoreAudio
@@ -73,10 +74,8 @@ enum AudioDevices {
     /// RMS level of a buffer mapped from -50…0 dB to 0…1.
     static func level(_ buffer: AVAudioPCMBuffer) -> Float {
         guard let ch = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
-        let n = Int(buffer.frameLength)
-        var sum: Float = 0
-        for i in 0..<n { sum += ch[0][i] * ch[0][i] }
-        let db = 20 * log10(sqrt(sum / Float(n)) + 1e-8)
+        let rms = vDSP.rootMeanSquare(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
+        let db = 20 * log10(rms + 1e-8)
         return max(0, min(1, (db + 50) / 50))
     }
 }
