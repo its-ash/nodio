@@ -40,6 +40,7 @@ private final class Session {
 
 // MARK: - AppDelegate
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem!
     private var hotkeyManager: HotkeyManager!
@@ -57,7 +58,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var isRecording = false
     private var session: Session?
     private var bag = Set<AnyCancellable>()
-    private var updateTimer: Timer?
     private var warmUpWork: DispatchWorkItem?
     private var menuBarIcon: NSImage?
     private var sleepObserver: NSObjectProtocol?
@@ -93,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.models.unloadIfIdle()
+            MainActor.assumeIsolated { self?.models.unloadIfIdle() }
         }
 
         let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
@@ -105,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     /// Show the banner even while a Nodio window has focus.
-    func userNotificationCenter(
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
@@ -113,12 +113,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func setupUpdateChecks() {
-        let check = { [weak self] in
-            guard self?.settings.autoUpdateCheck == true else { return }
-            UpdateChecker.checkIfDue()
+        UpdateService.shared.canAutoInstallNow = { [weak self] in
+            guard let self else { return false }
+            return !self.isRecording && !self.speechRecognizer.isSessionBusy
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: check)
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in check() }
+        UpdateService.shared.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        UpdateService.shared.stop()
     }
 
     // MARK: - Feedback
@@ -216,7 +219,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         add("Setup Guide…", #selector(openOnboarding))
         add("History…", #selector(openHistory), key: "y")
         add("Settings…", #selector(openSettings), key: ",")
-        add("Check for Updates…", #selector(checkForUpdates))
+        switch UpdateService.shared.phase {
+        case .downloading(let p):
+            add("Cancel Update Download (\(Int((p * 100).rounded()))%)", #selector(cancelUpdateDownload))
+        case .installing:
+            add("Installing Update…", nil)
+        default:
+            if let rel = UpdateService.shared.availableRelease {
+                add("Update to v\(rel.version)…", #selector(installAvailableUpdate))
+                add("Download v\(rel.version) DMG…", #selector(downloadUpdateDMG))
+            } else {
+                add("Check for Updates…", #selector(checkForUpdates))
+            }
+        }
         menu.addItem(.separator())
         add("Reset App Injection Profiles", #selector(resetInjectionProfiles))
         add("Check Permissions…", #selector(openPermissions))
@@ -233,7 +248,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func openSettings() { settingsWindow.show(.general) }
     @objc private func openOnboarding() { onboarding.show() }
     @objc private func openHistory() { settingsWindow.show(.history) }
-    @objc private func checkForUpdates() { UpdateChecker.check(userInitiated: true) }
+    @objc private func checkForUpdates() { UpdateService.shared.checkForUpdates(userInitiated: true) }
+    @objc private func installAvailableUpdate() { UpdateService.shared.installAvailableUpdate() }
+    @objc private func downloadUpdateDMG() { UpdateService.shared.openDirectDownload() }
+    @objc private func cancelUpdateDownload() { UpdateService.shared.cancelDownload() }
     @objc private func resetInjectionProfiles() { InjectionProfileStore.shared.reset() }
     @objc private func quitApp() { NSApp.terminate(self) }
 
@@ -437,6 +455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             self.speechRecognizer.endLiveSession { [weak self] in
                 guard let self, let s else { return }
                 self.finish(s)
+                UpdateService.shared.sessionDidEnd()
             }
         }
     }

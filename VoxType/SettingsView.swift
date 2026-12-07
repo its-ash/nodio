@@ -67,6 +67,7 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     @ObservedObject private var s = AppSettings.shared
+    @ObservedObject private var updater = UpdateService.shared
     @StateObject private var mic = MicTester()
     @State private var devices = AudioDevices.inputs()
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -134,16 +135,82 @@ private struct GeneralTab: View {
                             launchAtLogin = SMAppService.mainApp.status == .enabled
                         }
                     }
+            }
+            Section("Updates") {
                 HStack {
-                    Toggle("Check for updates daily", isOn: $s.autoUpdateCheck)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Nodio v\(updater.currentVersion)\(updater.currentBuild.isEmpty ? "" : " (\(updater.currentBuild))")")
+                        Text(updateStatusText)
+                            .font(.caption)
+                            .foregroundStyle(updateStatusColor)
+                    }
                     Spacer()
-                    Button("Check Now") { UpdateChecker.check(userInitiated: true) }
+                    switch updater.phase {
+                    case .downloading:
+                        Button("Cancel") { updater.cancelDownload() }
+                    case .installing:
+                        ProgressView().controlSize(.small)
+                    default:
+                        Button(updater.phase == .checking ? "Checking…" : "Check Now") {
+                            updater.checkForUpdates(userInitiated: true, showAlert: false)
+                        }
+                        .disabled(updater.isBusy)
+                    }
                 }
+                if case .downloading(let progress) = updater.phase {
+                    ProgressView(value: progress)
+                } else if let rel = updater.availableRelease {
+                    HStack {
+                        Button("Download & Install v\(rel.version.description)") {
+                            updater.installAvailableUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(updater.isBusy)
+                        Button("Download DMG") { updater.openDirectDownload() }
+                        if rel.assetSize > 0 {
+                            Spacer()
+                            Text(ByteCountFormatter.string(fromByteCount: rel.assetSize, countStyle: .file))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Toggle("Check for updates automatically", isOn: $s.autoUpdateCheck)
+                Toggle("Automatically download and install updates", isOn: $s.autoInstallUpdates)
+                    .disabled(!s.autoUpdateCheck)
+                Text("Checks public releases on its-ash/homebrew-tap and clears Gatekeeper quarantine automatically after updating.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
         .onChange(of: s.micUID) { uid in if mic.running { mic.start(uid: uid) } }
         .onDisappear { mic.stop() }
+    }
+
+    private var updateStatusText: String {
+        switch updater.phase {
+        case .checking: "Checking for updates…"
+        case .upToDate: "Up to date"
+        case .available(let rel): "Version \(rel.version) is available"
+        case .downloading(let p): "Downloading update… \(Int((p * 100).rounded()))%"
+        case .installing: "Installing update and restarting…"
+        case .failed(let msg): msg
+        case .idle:
+            if let rel = updater.availableRelease {
+                "Version \(rel.version) is available"
+            } else if let date = updater.lastCheckedAt {
+                "Last checked \(date.formatted(date: .abbreviated, time: .shortened))"
+            } else {
+                "Not checked yet"
+            }
+        }
+    }
+
+    private var updateStatusColor: Color {
+        switch updater.phase {
+        case .failed: .red
+        case .available, .downloading, .installing: .accentColor
+        default: .secondary
+        }
     }
 }
 

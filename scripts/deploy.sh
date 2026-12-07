@@ -6,10 +6,9 @@ cd "$ROOT"
 
 APP_NAME="Nodio"
 CASK="nodio"
-REPO="its-ash/Nodio"
+TAP_REPO="its-ash/homebrew-tap"
 PLIST="VoxType/Info.plist"
 APP="$ROOT/build/Nodio.app"
-DMG="$ROOT/build/Nodio.dmg"
 TAP="${TAP:-$ROOT/../homebrew-tap}"
 LLM_URL="${LLM_URL:-http://127.0.0.1:9694/v1/chat/completions}"
 LLM_MODEL="${LLM_MODEL:-router/text}"
@@ -29,6 +28,7 @@ tag_exists() {
   local v="$1"
   git rev-parse -q --verify "refs/tags/v$v" >/dev/null 2>&1 && return 0
   git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null 2>&1 && return 0
+  git -C "$TAP" ls-remote --exit-code --tags origin "refs/tags/nodio-v$v" >/dev/null 2>&1 && return 0
   return 1
 }
 
@@ -72,6 +72,7 @@ echo "==> Building release $APP_NAME"
 make --no-print-directory build CONFIG=release
 
 echo "==> Building DMG"
+DMG="$ROOT/build/$APP_NAME-$TARGET-macos.dmg"
 bash dmg/make.sh "$APP" "$DMG"
 [[ -f "$DMG" ]] || die "missing DMG: $DMG"
 
@@ -109,14 +110,12 @@ COMMITTED=1
 
 git push --atomic origin main "v$TARGET"
 
-NOTES=$'Download Nodio.dmg, open it, and drag Nodio to Applications. If macOS blocks it, double-click Fix Nodio.terminal or follow Read Me.txt in the DMG.\n\nRequires macOS 13.3+ (Ventura).\nGrant Accessibility and Microphone permissions on first launch. The Whisper model (~574 MB) downloads once on first launch.'
+NOTES=$'Download the DMG, open it, and drag Nodio to Applications. If macOS blocks it, double-click Fix Nodio.terminal or follow Read Me.txt in the DMG.\n\nRequires macOS 13.3+ (Ventura).\nGrant Accessibility and Microphone permissions on first launch. The Whisper model (~574 MB) downloads once on first launch.'
 
-gh release create "v$TARGET" "$DMG" \
-  -R "$REPO" \
-  --title "$APP_NAME v$TARGET" \
-  --notes "$NOTES" \
-  --latest \
-  --verify-tag
+gh release create "nodio-v$TARGET" "$DMG" \
+  -R "$TAP_REPO" \
+  --title "$APP_NAME $TARGET" \
+  --notes "$NOTES"
 
 (
   cd "$TAP"

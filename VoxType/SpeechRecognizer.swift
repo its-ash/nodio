@@ -120,6 +120,7 @@ final class SpeechRecognizer {
     private(set) var modelURL: URL?
     private(set) var isLoaded = false
     var isReady: Bool { modelURL != nil }
+    var isSessionBusy: Bool { isSessionActive }
     var onLoadStateChange: ((URL?) -> Void)?
     var onLoadFailure: ((URL) -> Void)?
     private var sessionID = 0

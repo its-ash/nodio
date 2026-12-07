@@ -151,6 +151,7 @@ final class AppSettings: ObservableObject {
     @Published var language: DictationLanguage { didSet { d.set(language.rawValue, forKey: Self.p + "language") } }
     @Published var vad: Bool { didSet { d.set(vad, forKey: Self.p + "vad") } }
     @Published var autoUpdateCheck: Bool { didSet { d.set(autoUpdateCheck, forKey: Self.p + "autoUpdateCheck") } }
+    @Published var autoInstallUpdates: Bool { didSet { d.set(autoInstallUpdates, forKey: Self.p + "autoInstallUpdates") } }
     @Published var handsFree: Bool { didSet { d.set(handsFree, forKey: Self.p + "handsFree") } }
     @Published var modelID: String { didSet { d.set(modelID, forKey: Self.p + "modelID") } }
     @Published var hotkeyRaw: String { didSet { d.set(hotkeyRaw, forKey: Self.p + "hotkey") } }
@@ -182,6 +183,7 @@ final class AppSettings: ObservableObject {
             : lang.flatMap(DictationLanguage.init(rawValue:)) ?? (bool("hinglish", false) ? .hinglish : .english)
         vad = bool("vad", true)
         autoUpdateCheck = bool("autoUpdateCheck", true)
+        autoInstallUpdates = bool("autoInstallUpdates", false)
         handsFree = bool("handsFree", true)
         modelID = d.string(forKey: Self.p + "modelID") ?? ModelFile.turbo.id
         hotkeyRaw = d.string(forKey: Self.p + "hotkey") ?? HotkeyChoice.fn.rawValue
