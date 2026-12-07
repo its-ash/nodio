@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import Foundation
 import os
+import SwiftUI
 import UserNotifications
 
 struct UpdateVersion: Comparable, Equatable, Hashable, Sendable, CustomStringConvertible {
@@ -430,7 +431,10 @@ final class UpdateService: ObservableObject {
         NSWorkspace.shared.open(availableRelease?.downloadURL ?? UpdateChecker.releasesPageURL)
     }
 
-    func checkForUpdates(userInitiated: Bool = false, showAlert: Bool = true) {
+    func checkForUpdates(userInitiated: Bool = false, showWindow: Bool = true) {
+        if userInitiated && showWindow {
+            UpdateWindowController.shared.show()
+        }
         if isBusy { return }
         let previous = phase
         if userInitiated || availableRelease == nil { phase = .checking }
@@ -457,8 +461,6 @@ final class UpdateService: ObservableObject {
                         } else {
                             self.pendingAutoInstall = true
                         }
-                    } else if userInitiated && showAlert {
-                        self.promptUpdate(update)
                     } else if !userInitiated, isNewVersion, self.notifiedVersion != update.version.description {
                         self.notifiedVersion = update.version.description
                         Self.postUpdateNotification(update)
@@ -467,16 +469,12 @@ final class UpdateService: ObservableObject {
                     self.availableRelease = nil
                     self.pendingAutoInstall = false
                     self.phase = userInitiated ? .upToDate : .idle
-                    if userInitiated && showAlert {
-                        Self.alert("Nodio Is Up to Date", "Version \(current) is the latest version.")
-                    }
                 }
             } catch is CancellationError {
                 self.phase = previous
             } catch {
                 if userInitiated {
                     self.phase = .failed(error.localizedDescription)
-                    if showAlert { Self.alert("Cannot Check for Updates", error.localizedDescription) }
                 } else {
                     self.phase = previous
                 }
@@ -584,39 +582,13 @@ final class UpdateService: ObservableObject {
         }
     }
 
-    private func promptUpdate(_ release: UpdateRelease) {
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
-        a.messageText = "Nodio \(release.version) Is Available"
-        let size = release.assetSize > 0
-            ? " (\(ByteCountFormatter.string(fromByteCount: release.assetSize, countStyle: .file)))"
-            : ""
-        a.informativeText = "You have version \(currentVersion). Download and install \(release.version)\(size) now?"
-        a.addButton(withTitle: "Download & Install")
-        a.addButton(withTitle: "Download Manually")
-        a.addButton(withTitle: "Later")
-        switch a.runModal() {
-        case .alertFirstButtonReturn: installAvailableUpdate()
-        case .alertSecondButtonReturn: openDirectDownload()
-        default: break
-        }
-    }
-
     private static func postUpdateNotification(_ release: UpdateRelease) {
         let c = UNMutableNotificationContent()
         c.title = "Nodio \(release.version) is available"
-        c.body = "Open Settings or the menu bar to download and install."
+        c.body = "Open Settings or the menu bar to update and restart."
         c.sound = .default
         let req = UNNotificationRequest(identifier: "nodio.update.\(release.version)", content: c, trigger: nil)
         UNUserNotificationCenter.current().add(req)
-    }
-
-    private static func alert(_ title: String, _ text: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
-        a.messageText = title
-        a.informativeText = text
-        a.runModal()
     }
 
     private static func resolveTargetAppURL() -> URL {
@@ -683,40 +655,23 @@ final class UpdateService: ObservableObject {
     }
 
     private nonisolated static func extractDMG(_ dmgURL: URL, to extractDir: URL) throws {
-        let attach = Process()
-        attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        attach.arguments = ["attach", dmgURL.path, "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-plist"]
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        attach.standardOutput = outPipe
-        attach.standardError = errPipe
-        try attach.run()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        attach.waitUntilExit()
+        let mountURL = extractDir.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountURL, withIntermediateDirectories: true)
 
-        guard attach.terminationStatus == 0 else {
-            let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw UpdateError.extractionFailed(msg)
-        }
-
-        guard let plist = try? PropertyListSerialization.propertyList(from: outData, format: nil) as? [String: Any],
-              let entities = plist["system-entities"] as? [[String: Any]],
-              let mountPath = entities.compactMap({ $0["mount-point"] as? String }).first else {
-            throw UpdateError.extractionFailed("Could not mount disk image.")
-        }
+        try runTool("/usr/bin/hdiutil", [
+            "attach", dmgURL.path, "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-mountpoint", mountURL.path,
+        ])
 
         defer {
             let detach = Process()
             detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-            detach.arguments = ["detach", mountPath, "-force"]
+            detach.arguments = ["detach", mountURL.path, "-force"]
             detach.standardOutput = FileHandle.nullDevice
             detach.standardError = FileHandle.nullDevice
             try? detach.run()
             detach.waitUntilExit()
         }
 
-        let mountURL = URL(fileURLWithPath: mountPath, isDirectory: true)
         guard let sourceApp = UpdateChecker.findAppBundle(in: mountURL) else {
             throw UpdateError.bundleNotFound
         }
@@ -815,5 +770,164 @@ final class UpdateService: ObservableObject {
         var pid: pid_t = 0
         rc = posix_spawn(&pid, "/bin/sh", &actions, &attr, argv, envp)
         guard rc == 0 else { throw UpdateError.launchFailed(String(cString: strerror(rc))) }
+    }
+}
+
+// MARK: - In-App Update Window
+
+@MainActor
+final class UpdateWindowController: NSObject, NSWindowDelegate {
+    static let shared = UpdateWindowController()
+
+    private var window: NSWindow?
+
+    func show() {
+        if window == nil {
+            let root = UpdateWindowView { [weak self] in self?.close() }
+            let w = NSWindow(contentViewController: NSHostingController(rootView: root))
+            w.title = "Software Update"
+            w.styleMask = [.titled, .closable, .fullSizeContentView]
+            w.titlebarAppearsTransparent = true
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.center()
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+    }
+}
+
+private struct UpdateWindowView: View {
+    @ObservedObject private var updater = UpdateService.shared
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 56, height: 56)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(headline).font(.headline)
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            switch updater.phase {
+            case .checking, .installing:
+                ProgressView()
+                    .progressViewStyle(.linear)
+            case .downloading(let progress):
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            default:
+                EmptyView()
+            }
+
+            HStack {
+                Spacer()
+                actions
+            }
+        }
+        .padding(22)
+        .frame(width: 340)
+    }
+
+    private var versionLabel: String {
+        updater.availableRelease?.version.description ?? ""
+    }
+
+    private var headline: String {
+        switch updater.phase {
+        case .checking: "Checking for Updates…"
+        case .upToDate, .idle:
+            updater.availableRelease != nil ? "Nodio \(versionLabel) Is Available" : "Nodio Is Up to Date"
+        case .available(let rel): "Nodio \(rel.version) Is Available"
+        case .downloading: "Downloading Nodio \(versionLabel)…"
+        case .installing: "Installing Nodio \(versionLabel)…"
+        case .failed: "Update Failed"
+        }
+    }
+
+    private var subtitle: String {
+        switch updater.phase {
+        case .checking:
+            return "Checking its-ash/homebrew-tap for newer releases."
+        case .upToDate, .idle:
+            if let rel = updater.availableRelease {
+                return availableSubtitle(rel)
+            }
+            return "You have version \(updater.currentVersion), which is the latest version."
+        case .available(let rel):
+            return availableSubtitle(rel)
+        case .downloading:
+            return "Downloading directly into Nodio. The app will restart automatically once installed."
+        case .installing:
+            return "Replacing Nodio.app and restarting automatically…"
+        case .failed(let msg):
+            return msg
+        }
+    }
+
+    private func availableSubtitle(_ rel: UpdateRelease) -> String {
+        let size = rel.assetSize > 0
+            ? " (\(ByteCountFormatter.string(fromByteCount: rel.assetSize, countStyle: .file)))"
+            : ""
+        return "You have version \(updater.currentVersion). Download\(size) and restart Nodio now?"
+    }
+
+    @ViewBuilder private var actions: some View {
+        switch updater.phase {
+        case .checking:
+            Button("Close", action: onClose)
+        case .downloading:
+            Button("Cancel") { updater.cancelDownload() }
+        case .installing:
+            EmptyView()
+        case .available:
+            Button("Later", action: onClose)
+            Button("Update & Restart") { updater.installAvailableUpdate() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        case .failed:
+            Button("Close", action: onClose)
+            Button("Try Again") {
+                if updater.availableRelease != nil {
+                    updater.installAvailableUpdate()
+                } else {
+                    updater.checkForUpdates(userInitiated: true, showWindow: false)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+        case .upToDate, .idle:
+            if updater.availableRelease != nil {
+                Button("Later", action: onClose)
+                Button("Update & Restart") { updater.installAvailableUpdate() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            } else {
+                Button("OK", action: onClose)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
     }
 }

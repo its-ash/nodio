@@ -183,7 +183,7 @@ final class AppSettings: ObservableObject {
             : lang.flatMap(DictationLanguage.init(rawValue:)) ?? (bool("hinglish", false) ? .hinglish : .english)
         vad = bool("vad", true)
         autoUpdateCheck = bool("autoUpdateCheck", true)
-        autoInstallUpdates = bool("autoInstallUpdates", false)
+        autoInstallUpdates = bool("autoInstallUpdates", true)
         handsFree = bool("handsFree", true)
         modelID = d.string(forKey: Self.p + "modelID") ?? ModelFile.turbo.id
         hotkeyRaw = d.string(forKey: Self.p + "hotkey") ?? HotkeyChoice.fn.rawValue

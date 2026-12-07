@@ -152,7 +152,7 @@ private struct GeneralTab: View {
                         ProgressView().controlSize(.small)
                     default:
                         Button(updater.phase == .checking ? "Checking…" : "Check Now") {
-                            updater.checkForUpdates(userInitiated: true, showAlert: false)
+                            updater.checkForUpdates(userInitiated: true, showWindow: false)
                         }
                         .disabled(updater.isBusy)
                     }
@@ -161,12 +161,11 @@ private struct GeneralTab: View {
                     ProgressView(value: progress)
                 } else if let rel = updater.availableRelease {
                     HStack {
-                        Button("Download & Install v\(rel.version.description)") {
+                        Button("Update & Restart (v\(rel.version.description))") {
                             updater.installAvailableUpdate()
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(updater.isBusy)
-                        Button("Download DMG") { updater.openDirectDownload() }
                         if rel.assetSize > 0 {
                             Spacer()
                             Text(ByteCountFormatter.string(fromByteCount: rel.assetSize, countStyle: .file))
@@ -175,7 +174,7 @@ private struct GeneralTab: View {
                     }
                 }
                 Toggle("Check for updates automatically", isOn: $s.autoUpdateCheck)
-                Toggle("Automatically download and install updates", isOn: $s.autoInstallUpdates)
+                Toggle("Auto-download and restart when idle", isOn: $s.autoInstallUpdates)
                     .disabled(!s.autoUpdateCheck)
                 Text("Checks public releases on its-ash/homebrew-tap and clears Gatekeeper quarantine automatically after updating.")
                     .font(.caption).foregroundStyle(.secondary)

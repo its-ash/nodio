@@ -221,13 +221,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         add("Settings…", #selector(openSettings), key: ",")
         switch UpdateService.shared.phase {
         case .downloading(let p):
-            add("Cancel Update Download (\(Int((p * 100).rounded()))%)", #selector(cancelUpdateDownload))
+            add("Downloading Update (\(Int((p * 100).rounded()))%)…", #selector(showUpdateWindow))
         case .installing:
-            add("Installing Update…", nil)
+            add("Installing Update & Restarting…", nil)
         default:
             if let rel = UpdateService.shared.availableRelease {
-                add("Update to v\(rel.version)…", #selector(installAvailableUpdate))
-                add("Download v\(rel.version) DMG…", #selector(downloadUpdateDMG))
+                add("Update to v\(rel.version) & Restart…", #selector(installAvailableUpdate))
             } else {
                 add("Check for Updates…", #selector(checkForUpdates))
             }
@@ -249,9 +248,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func openOnboarding() { onboarding.show() }
     @objc private func openHistory() { settingsWindow.show(.history) }
     @objc private func checkForUpdates() { UpdateService.shared.checkForUpdates(userInitiated: true) }
-    @objc private func installAvailableUpdate() { UpdateService.shared.installAvailableUpdate() }
-    @objc private func downloadUpdateDMG() { UpdateService.shared.openDirectDownload() }
-    @objc private func cancelUpdateDownload() { UpdateService.shared.cancelDownload() }
+    @objc private func showUpdateWindow() { UpdateWindowController.shared.show() }
+    @objc private func installAvailableUpdate() {
+        UpdateWindowController.shared.show()
+        UpdateService.shared.installAvailableUpdate()
+    }
     @objc private func resetInjectionProfiles() { InjectionProfileStore.shared.reset() }
     @objc private func quitApp() { NSApp.terminate(self) }
 
