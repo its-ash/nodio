@@ -2,7 +2,6 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import Combine
-import Sentry
 import UserNotifications
 
 @main
@@ -63,21 +62,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var sleepObserver: NSObjectProtocol?
 
     private static let warmUpDelay: TimeInterval = 0.18
-    private static let sentryDSN = "https://8896ed4a00c858351cad58867d58a0fd@o4512363371692032.ingest.us.sentry.io/4512363378769920"
 
     // MARK: - Launch
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        SentrySDK.start { o in
-            o.dsn = Self.sentryDSN
-            #if DEBUG
-            o.debug = true
-            o.environment = "debug"
-            #endif
-            o.sendDefaultPii = false
-            o.enableAppHangTracking = false
-            o.enableAutoPerformanceTracing = false
-        }
         NSApp.setActivationPolicy(.accessory)
         UNUserNotificationCenter.current().delegate = self
 
