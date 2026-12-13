@@ -14,7 +14,7 @@ let package = Package(
             name: "VoxType",
             dependencies: ["whisper"],
             path: "VoxType",
-            exclude: ["Info.plist", "README.md", "Nodio.entitlements"],
+            exclude: ["Info.plist", "README.md", "Nodio.entitlements", "Resources/AppIcon.png", "Resources/AppIcon.svg"],
             resources: [.copy("Resources/mic.svg"), .copy("AppIcon.icns")],
             linkerSettings: [
                 .linkedFramework("Cocoa"),
@@ -22,9 +22,16 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("Carbon"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("IOKit"),
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
             ]
-        )
+        ),
+        .testTarget(
+            name: "VoxTypeTests",
+            dependencies: ["VoxType"]
+        ),
     ]
 )

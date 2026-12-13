@@ -28,6 +28,7 @@ private final class Session {
     let style: AppStyle
     var finalRaw = ""
     var liveText = ""
+    var audioWasAllZero = false
 
     init(live: Bool, app: NSRunningApplication?, overrides: [String: AppStyle]) {
         self.live = live
@@ -41,6 +42,17 @@ private final class Session {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+    private enum SessionPhase: Equatable {
+        case idle
+        case armed
+        case recordingHold
+        case recordingLocked
+        case processing
+        case injecting
+    }
+
+    private enum PendingStart { case hold, locked }
+
     private var statusItem: NSStatusItem!
     private var hotkeyManager: HotkeyManager!
     private let audioRecorder = AudioRecorder()
@@ -54,14 +66,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private let history = HistoryStore.shared
     let transcriptionStore = TranscriptionStore()
 
-    private var isRecording = false
+    private var phase: SessionPhase = .idle
+    private var pendingStart: PendingStart?
     private var session: Session?
     private var bag = Set<AnyCancellable>()
     private var warmUpWork: DispatchWorkItem?
     private var menuBarIcon: NSImage?
-    private var sleepObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
-    private static let warmUpDelay: TimeInterval = 0.18
+    private static let warmUpDelay: TimeInterval = 0.12
+
+    private var isRecording: Bool { phase == .recordingHold || phase == .recordingLocked }
+    private var isBusy: Bool { phase == .recordingHold || phase == .recordingLocked || phase == .processing || phase == .injecting }
 
     // MARK: - Launch
 
@@ -78,11 +94,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         models.activate()
         setupUpdateChecks()
-        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.models.unloadIfIdle() }
-        }
+        setupWorkspaceObservers()
+        setupAudioSettingsObservers()
 
         let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         if !OnboardingWindowController.isDone || !micOK || !AXIsProcessTrusted() {
@@ -92,7 +105,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    /// Show the banner even while a Nodio window has focus.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
@@ -103,13 +115,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func setupUpdateChecks() {
         UpdateService.shared.canAutoInstallNow = { [weak self] in
             guard let self else { return false }
-            return !self.isRecording && !self.speechRecognizer.isSessionBusy
+            return !self.isBusy && !self.speechRecognizer.isSessionBusy
         }
         UpdateService.shared.start()
     }
 
+    private func setupWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.audioRecorder.teardownNow()
+                self?.models.unloadIfIdle()
+            }
+        })
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.hotkeyManager?.recoverAfterWakeOrSessionSwitch()
+            }
+        })
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.hotkeyManager?.recoverAfterWakeOrSessionSwitch()
+            }
+        })
+    }
+
+    private func setupAudioSettingsObservers() {
+        settings.$micUID.dropFirst().removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, !self.isRecording else { return }
+                self.audioRecorder.teardownNow()
+            }
+            .store(in: &bag)
+        settings.$preferBuiltInMicOnBluetooth.dropFirst().removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, !self.isRecording else { return }
+                self.audioRecorder.teardownNow()
+            }
+            .store(in: &bag)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        audioRecorder.teardownNow()
         UpdateService.shared.stop()
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { nc.removeObserver(obs) }
+        workspaceObservers.removeAll()
     }
 
     // MARK: - Feedback
@@ -146,7 +203,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             .store(in: &bag)
     }
 
-    /// The menu bar icon shows when the model is not usable yet.
     private func updateStatusIcon(_ phase: ModelCenter.Phase) {
         guard let button = statusItem.button else { return }
         let symbol: String? = switch phase {
@@ -283,7 +339,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    /// Prompts on first launch; alerts when access was denied before.
     private func requestMicrophonePermissionOnLaunch() {
         let denied: Bool
         let undetermined: Bool
@@ -319,13 +374,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private func setupHotkey() {
         hotkeyManager = HotkeyManager(
-            onPress: { [weak self] in self?.startRecording() },
+            onPress: { [weak self] in self?.startRecording(mode: .hold) },
             onRelease: { [weak self] in self?.stopRecording() },
             onToggle: { [weak self] in
                 guard let self else { return }
-                self.isRecording ? self.stopRecording() : self.startRecording()
+                self.isRecording ? self.stopRecording() : self.startRecording(mode: .locked)
             },
-            isSessionActive: { [weak self] in self?.isRecording ?? false },
+            onCancel: { [weak self] in self?.cancelActiveSession() },
+            onSpeculativeRelease: { [weak self] in
+                guard let self, self.phase == .recordingHold else { return }
+                self.speechRecognizer.beginSpeculativeFinal()
+            },
+            onSpeculativeCancel: { [weak self] in
+                self?.speechRecognizer.cancelSpeculativeFinal()
+            },
+            isSessionActive: { [weak self] in self?.isBusy ?? false },
+            isRecordingActive: { [weak self] in self?.isRecording ?? false },
             onKeyDown: { [weak self] in self?.primeMicrophone() },
             onKeyCancel: { [weak self] in self?.cancelPrime() }
         )
@@ -342,14 +406,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         hotkeyManager.checkAccessibilityAndStart()
     }
 
-    // MARK: - Session
+    // MARK: - Push-to-Talk State Machine
 
-    /// Opens the mic on hotkey down so speech during the hold threshold is
-    /// kept, and pre-warms the Whisper model after a brief delay (ignoring quick
-    /// taps and shortcuts). Only when a session could start.
     private func primeMicrophone() {
         guard !isRecording, models.isReady, micAuthorized else { return }
-        audioRecorder.prime(deviceUID: settings.micUID)
+        if phase == .idle { phase = .armed }
+        audioRecorder.prime(
+            deviceUID: settings.micUID,
+            preferBuiltInOnBluetooth: settings.preferBuiltInMicOnBluetooth
+        )
         warmUpWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.models.warmUp() }
         warmUpWork = work
@@ -359,6 +424,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func cancelPrime() {
         warmUpWork?.cancel()
         warmUpWork = nil
+        pendingStart = nil
+        if phase == .armed { phase = .idle }
         audioRecorder.cancelPrime()
     }
 
@@ -369,9 +436,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
-    private func startRecording() {
+    private func startRecording(mode: PendingStart) {
         guard !isRecording else { return }
+        // Re-entry guard: if previous utterance is still finishing decode/injection,
+        // queue this dictation cleanly instead of dropping the previous transcript.
+        if phase == .processing || phase == .injecting || speechRecognizer.isSessionBusy {
+            pendingStart = mode
+            audioRecorder.prime(
+                deviceUID: settings.micUID,
+                preferBuiltInOnBluetooth: settings.preferBuiltInMicOnBluetooth
+            )
+            debugLog("startRecording deferred — previous session still finishing")
+            return
+        }
         guard models.isReady else {
+            phase = .idle
             debugLog("startRecording ignored — model not ready: \(models.status)")
             hudController.show()
             showFailure(models.phase.hudMessage)
@@ -379,16 +458,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             if case .failed = models.phase { onboarding.show() }
             return
         }
-        isRecording = true
+
+        phase = mode == .hold ? .recordingHold : .recordingLocked
+        pendingStart = nil
         warmUpWork?.cancel()
         warmUpWork = nil
         models.warmUp()
-        debugLog("startRecording called")
+        debugLog("startRecording called (\(mode))")
 
         requestMicPermission { [weak self] granted in
             guard let self, self.isRecording else { return }
             guard granted else {
-                self.isRecording = false
+                self.phase = .idle
                 self.audioRecorder.cancelPrime()
                 self.openPermissions()
                 return
@@ -410,7 +491,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 vocabulary: self.settings.vocabularyTerms,
                 vadModelPath: self.models.vadPath,
                 saveRecording: self.settings.saveRecordings,
-                stablePartials: s.live
+                stablePartials: s.live,
+                livePreview: self.settings.livePreview,
+                beamSearch: self.settings.beamSearch
             )
             self.speechRecognizer.startLiveSession(config: config) { [weak self] text, isFinal in
                 self?.handleTranscript(text, isFinal: isFinal, session: s)
@@ -419,34 +502,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let recognizer = self.speechRecognizer
             let started = self.audioRecorder.start(
                 deviceUID: self.settings.micUID,
+                preferBuiltInOnBluetooth: self.settings.preferBuiltInMicOnBluetooth,
                 powerHandler: { [weak self] level in self?.hudController.updateAudioLevel(level) },
-                bufferHandler: { recognizer.feed($0) }
+                pcmHandler: { samples, sr in recognizer.feedRaw(samples, sampleRate: sr) }
             )
             if !started {
-                self.isRecording = false
+                self.phase = .idle
                 self.session = nil
-                self.speechRecognizer.endLiveSession()
+                self.speechRecognizer.cancelLiveSession()
                 self.showFailure("Microphone unavailable")
             }
         }
     }
 
     private func stopRecording() {
+        if pendingStart != nil {
+            pendingStart = nil
+            audioRecorder.cancelPrime()
+            return
+        }
         guard isRecording else { cancelPrime(); return }
-        isRecording = false
+        phase = .processing
         debugLog("stopRecording called")
         playFeedback(.stop)
         let s = session
 
-        audioRecorder.stop { [weak self] in
+        audioRecorder.stop(keepWarm: true) { [weak self] in
             guard let self else { return }
+            s?.audioWasAllZero = self.audioRecorder.lastSessionWasSilentZero
             self.hudController.updateState(.transcribing)
             self.speechRecognizer.endLiveSession { [weak self] in
-                guard let self, let s else { return }
+                guard let self, let s, self.session === s else { return }
                 self.finish(s)
                 UpdateService.shared.sessionDidEnd()
             }
         }
+    }
+
+    /// Instant Escape cancellation during recording or inference.
+    private func cancelActiveSession() {
+        guard isBusy || phase == .armed else { return }
+        debugLog("cancelActiveSession (Escape)")
+        pendingStart = nil
+        warmUpWork?.cancel()
+        warmUpWork = nil
+        session = nil
+        phase = .idle
+        speechRecognizer.cancelLiveSession()
+        audioRecorder.stop(keepWarm: true) {}
+        hudController.updateState(.done, message: "Cancelled")
+        hudController.hide(after: 0.7)
     }
 
     private func handleTranscript(_ raw: String, isFinal: Bool, session s: Session) {
@@ -465,48 +570,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private func finish(_ s: Session) {
         let seconds = Date().timeIntervalSince(s.start)
-        let ownsHUD = { [weak self] in self.map { !$0.isRecording } ?? false }
+        let ownsHUD = { [weak self] in self.map { !$0.isRecording && $0.session === s } ?? false }
 
         if s.live {
+            phase = .injecting
             textInjector.endLiveStream()
             let text = s.liveText
-            guard !text.isEmpty else {
-                if ownsHUD() { showFailure() }
-                return
+            completePhaseAndDrainPending(for: s) {
+                guard !text.isEmpty else {
+                    if ownsHUD() {
+                        self.showFailure(s.audioWasAllZero ? "Mic muted or blocked" : nil)
+                    }
+                    return
+                }
+                if self.settings.saveHistory {
+                    self.history.add(text, app: s.appName, seconds: seconds)
+                }
+                if ownsHUD() { self.showDone() }
             }
-            history.add(text, app: s.appName, seconds: seconds)
-            if ownsHUD() { showDone() }
             return
         }
 
         switch TextPostProcessor.process(s.finalRaw, style: s.style, settings: settings) {
         case .none:
-            if ownsHUD() { showFailure() }
+            completePhaseAndDrainPending(for: s) {
+                if ownsHUD() {
+                    self.showFailure(s.audioWasAllZero ? "Mic muted or blocked" : nil)
+                }
+            }
         case .deleteLast:
+            phase = .injecting
             textInjector.deleteLast { [weak self] ok in
-                guard ownsHUD() else { return }
-                ok ? self?.showDone() : self?.showFailure("Nothing to delete")
+                guard let self else { return }
+                self.completePhaseAndDrainPending(for: s) {
+                    guard ownsHUD() else { return }
+                    ok ? self.showDone() : self.showFailure("Nothing to delete")
+                }
             }
         case .undo:
-            textInjector.undo { [weak self] in if ownsHUD() { self?.showDone() } }
+            phase = .injecting
+            textInjector.undo { [weak self] in
+                guard let self else { return }
+                self.completePhaseAndDrainPending(for: s) {
+                    if ownsHUD() { self.showDone() }
+                }
+            }
         case .insert(let text):
-            textInjector.insert(text) { [weak self] in
+            phase = .injecting
+            textInjector.insert(text) { [weak self] result in
                 guard let self else { return }
                 self.transcriptionStore.lastTranscription = text
-                self.history.add(text, app: s.appName, seconds: seconds)
-                if ownsHUD() { self.showDone() }
+                if self.settings.saveHistory {
+                    self.history.add(text, app: s.appName, seconds: seconds)
+                }
+                self.completePhaseAndDrainPending(for: s) {
+                    guard ownsHUD() else { return }
+                    switch result {
+                    case .injected: self.showDone()
+                    case .copiedSecureField: self.showDone("Password field — copied")
+                    case .copiedNoField: self.showDone("Copied to clipboard")
+                    case .failed: self.showFailure("Could not insert text")
+                    }
+                }
             }
         }
     }
 
-    private func showDone() {
-        hudController.updateState(.done)
-        hudController.hide(after: 1.2)
+    private func completePhaseAndDrainPending(for s: Session, feedback: () -> Void) {
+        feedback()
+        if session === s {
+            session = nil
+            phase = .idle
+        }
+        if let queued = pendingStart {
+            pendingStart = nil
+            if queued == .locked || hotkeyManager.isTriggerPhysicallyDown {
+                startRecording(mode: queued)
+            } else {
+                audioRecorder.cancelPrime()
+            }
+        }
+    }
+
+    private func showDone(_ message: String? = nil) {
+        hudController.updateState(.done, message: message)
+        hudController.hide(after: message == nil ? 1.0 : 1.8)
     }
 
     private func showFailure(_ message: String? = nil) {
         hudController.updateState(.failed, message: message)
-        hudController.hide(after: message == nil ? 1.2 : 2.0)
+        hudController.hide(after: message == nil ? 1.2 : 2.2)
         playFeedback(.failed)
     }
 

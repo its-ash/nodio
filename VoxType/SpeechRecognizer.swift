@@ -6,34 +6,54 @@ import os
 import whisper
 
 /// On-device English (India) or Hinglish transcription with whisper.cpp (Metal).
-/// Partial results come from re-decoding the growing audio window on a
-/// fixed tick; the window is trimmed at segment boundaries so cost stays
-/// bounded on long holds. Weights load on demand and unload after idle time.
+///
+/// Performance architecture:
+/// - Audio thread never locks Whisper or runs `AVAudioConverter`; it appends mono Float32 into
+///   a lightweight unfair-locked staging buffer that is drained and resampled on `whisperQueue`.
+/// - Default batch mode runs zero Whisper decodes during short utterances (<18 s), avoiding GPU
+///   contention and queue stalls at key release; long monologues commit clauses in the background
+///   at natural Silero VAD pauses so only the last clause waits for release.
+/// - Speculative final decoding starts immediately on Fn release while blip debounce runs,
+///   cutting debounce time out of perceived release-to-land latency.
+/// - Tuned Silero VAD pre-gate, pre-tokenized prompt (`<= 224` tokens), greedy final decode
+///   (with temperature fallback intact), and phantom/prompt-echo rejection keep output fast and clean.
 final class SpeechRecognizer {
-    private static let sampleRate = 16_000.0
-    private static let tickInterval: TimeInterval = 1.2
-    private static let maxWindowSeconds = 20.0
-    private static let minSpeechSeconds = 0.3
+    static let sampleRate = 16_000.0
+    private static let liveTickInterval: TimeInterval = 1.2
+    private static let batchMonitorInterval: TimeInterval = 0.55
+    private static let maxLiveWindowSeconds = 20.0
+    private static let batchPauseChunkMinSeconds = 18.0
+    private static let batchHardChunkMaxSeconds = 26.0
+    private static let batchTrailingSilenceSeconds = 0.6
+    private static let batchTrailingSilenceRMS: Float = 0.008
+    private static let minSpeechSeconds = 0.2
     private static let minDecodeSamples = Int(sampleRate * 1.1)
     private static let silenceRMS: Float = 0.004
     private static let noSpeechProb: Float = 0.6
-    private static let idleUnloadDelay: TimeInterval = 120
     private static let language = strdup("en")!
     private static let hindi = strdup("hi")!
-    // Whisper reads the prompt as the text spoken just before the audio and
-    // copies its style, so a sample (punctuation, numerals, British
-    // spelling) works better than an instruction.
+    // Whisper reads the prompt as text spoken just before the audio and copies its style.
     private static let basePrompt = "Okay, I've organised the notes from today's meeting. Let's review them on Monday at 5 pm, and I'll share the report with the team."
     private static let beamSize: Int32 = 5
-    // Input conditioning: high-pass corner, and how far quiet input is raised.
+    // Input conditioning: 80 Hz high-pass and gentle boost for quiet speech.
     private static let highPassHz = 80.0
     private static let targetRMS: Float = 0.05
     private static let maxGain: Float = 10
     private static let peakLimit: Float = 0.9
     private static let maxWholeSamples = Int(sampleRate * 60)
     private static let contextWords = 32
-    // Devanagari prompt: a Latin prompt makes Whisper answer in English. `Hinglish.romanize` turns the output into Latin letters.
+    // Devanagari prompt: Latin prompts make Whisper answer in English. `Hinglish.romanize` turns output into Latin letters.
     private static let hinglishPrompt = "हाँ, मैं कल ऑफिस आऊँगा। ठीक है, मीटिंग पाँच बजे रखते हैं। तुम क्या कर रहे हो? बहुत धन्यवाद, भाई!"
+
+    struct Timing: Equatable {
+        var encodeMs: Float = 0
+        var decodeMs: Float = 0
+        var promptMs: Float = 0
+        var wallMs: Double = 0
+        var audioSeconds: Double = 0
+        var speechSeconds: Double = 0
+        var usedSpeculative = false
+    }
 
     /// Per-session options, captured when a session starts.
     struct Config: Equatable {
@@ -42,21 +62,33 @@ final class SpeechRecognizer {
         var vadModelPath: String?
         /// Keep the session's audio for `RecordingStore`.
         var saveRecording = false
+        /// Live typing inserts agreed words while speaking.
         var stablePartials = false
+        /// Show partial transcript updates in the HUD while speaking (off = fastest batch-on-release).
+        var livePreview = false
+        /// Use beam search (size 5) on the final pass instead of fast greedy (`best_of = 1`).
+        var beamSearch = false
 
-        var prompt: String {
-            let head = switch language {
+        var usesPeriodicPartials: Bool { stablePartials || livePreview }
+
+        var basePrompt: String {
+            switch language {
             case .english: SpeechRecognizer.basePrompt
             case .hinglish: SpeechRecognizer.hinglishPrompt
             }
-            // Whisper only reads the last ~224 prompt tokens; keep the list short.
-            let terms = vocabulary.prefix(60).joined(separator: ", ")
-            return terms.isEmpty ? head : "\(head) Terms: \(terms)."
+        }
+
+        var prompt: String {
+            // Token cap (<= 224) is enforced strictly via `whisper_tokenize`.
+            let terms = vocabulary.prefix(80).joined(separator: ", ")
+            return terms.isEmpty ? basePrompt : "\(basePrompt) Terms: \(terms)."
         }
     }
+
     private static let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false
     )!
+
     private static let threads: Int32 = {
         var perf: Int32 = 0
         var size = MemoryLayout<Int32>.size
@@ -66,28 +98,85 @@ final class SpeechRecognizer {
         return Int32(max(1, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
     }()
 
-    private struct Segment { let text: String; let t0: Int64 }
+    private struct Segment {
+        let text: String
+        let t0: Int64
+        let noSpeechProb: Float
+    }
     private struct VADSlice { let origStart: Int; let outStart: Int; let count: Int }
 
-    /// Lock-free-fast gate that lets main immediately abort an in-flight partial decode.
-    private final class PartialGate {
-        private let state = OSAllocatedUnfairLock(initialState: (active: 0, running: 0))
-        func allow(_ id: Int) { state.withLock { $0.active = id } }
-        func abort() { state.withLock { $0.active = 0 } }
-        func begin(_ id: Int) -> Bool {
-            state.withLock {
-                $0.running = id
-                return $0.active == id
+    /// Fast unfair-locked abort gate so main can abort partials, speculative decodes, or Esc-cancelled finals.
+    private final class AbortGate {
+        private struct State {
+            var activeSession = 0
+            var generation = 0
+            var runningSession = 0
+            var runningGeneration = 0
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        @discardableResult
+        func allow(session: Int) -> Int {
+            state.withLock { s in
+                s.activeSession = session
+                s.generation &+= 1
+                return s.generation
             }
         }
+
+        func currentGeneration(for session: Int) -> Int? {
+            state.withLock { s in
+                s.activeSession == session ? s.generation : nil
+            }
+        }
+
+        func abortCurrent() {
+            state.withLock { s in
+                s.generation &+= 1
+            }
+        }
+
+        func abortSession() {
+            state.withLock { s in
+                s.activeSession = 0
+                s.generation &+= 1
+            }
+        }
+
+        func begin(session: Int, generation: Int) -> Bool {
+            state.withLock { s in
+                guard s.activeSession == session, s.generation == generation else { return false }
+                s.runningSession = session
+                s.runningGeneration = generation
+                return true
+            }
+        }
+
         var shouldAbort: Bool {
-            state.withLock { $0.active != $0.running }
+            state.withLock { s in
+                s.activeSession != s.runningSession || s.generation != s.runningGeneration
+            }
         }
     }
 
     private static let abortCallback: ggml_abort_callback = { ptr in
         guard let ptr else { return false }
-        return Unmanaged<PartialGate>.fromOpaque(ptr).takeUnretainedValue().shouldAbort
+        return Unmanaged<AbortGate>.fromOpaque(ptr).takeUnretainedValue().shouldAbort
+    }
+
+    /// Raw mono PCM staging inbox between the audio thread and `whisperQueue`.
+    private struct RawInbox {
+        var accepting = false
+        var chunks: [(samples: [Float], sampleRate: Double)] = []
+        var current: [Float] = []
+        var currentRate: Double = 0
+    }
+
+    private struct SpeculativeResult {
+        let session: Int
+        let sampleCount: Int
+        let text: String
+        let timing: Timing
     }
 
     // Whisper queue only.
@@ -96,36 +185,40 @@ final class SpeechRecognizer {
     private var loadedURL: URL?
     private var vadCtx: OpaquePointer?
     private var loadedVADPath: String?
+    private var qSamples: [Float] = []
+    private var qWhole: [Float] = []
+    private var qWholeLimit = 0
+    private var qKeepRecording = false
+    private var qConverter: AVAudioConverter?
+    private var qConverterRate: Double = 0
     private var committed: [String] = []
     private var prevHyp: [String] = []
     private var qSession = 0
     private var qModelURL: URL?
-    private var qPrompt = ""
-    private var qVADPath: String?
-    private var qLanguage: DictationLanguage = .english
-    private var qStable = false
-    private let partialGate = PartialGate()
+    private var qConfig = Config()
+    private var cachedPromptText = ""
+    private var cachedPromptModel: URL?
+    private var cachedPromptTokens: [whisper_token] = []
+    private var speculativeResult: SpeculativeResult?
 
-    // Guarded by `lock` (audio thread + whisper queue + main).
-    private let lock = NSLock()
-    private var samples: [Float] = []
-    private var whole: [Float] = []
-    private var wholeLimit = 0
-    private var keepRecording = false
-    private var accepting = false
-    private var converter: AVAudioConverter?
-    private var convertBuffer: AVAudioPCMBuffer?
+    // Shared audio thread <-> whisper queue <-> main.
+    private let rawInbox = OSAllocatedUnfairLock(initialState: RawInbox())
+    private let abortGate = AbortGate()
 
     // Main thread only.
     private(set) var modelURL: URL?
     private(set) var isLoaded = false
+    private(set) var lastTiming = Timing()
+    var idleUnloadDelay: TimeInterval = 600
     var isReady: Bool { modelURL != nil }
     var isSessionBusy: Bool { isSessionActive }
     var onLoadStateChange: ((URL?) -> Void)?
     var onLoadFailure: ((URL) -> Void)?
     private var sessionID = 0
     private var isSessionActive = false
+    private var speculativeActive = false
     private var pending = false
+    private var currentConfig = Config()
     private var timer: Timer?
     private var idleTimer: Timer?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -151,13 +244,21 @@ final class SpeechRecognizer {
         self.modelURL = modelURL
         cancelIdleUnload()
         guard changed else { return }
-        partialGate.abort()
+        abortGate.abortSession()
         queue.async { [weak self] in
             guard let self else { return }
             self.qModelURL = modelURL
             if self.loadedURL != modelURL {
                 self.freeModelsOnQueue()
             }
+        }
+    }
+
+    /// Updates idle eviction timeout and reschedules if currently idle and loaded.
+    func setIdleUnloadDelay(_ seconds: TimeInterval) {
+        idleUnloadDelay = max(0, seconds)
+        if isLoaded && !isSessionActive {
+            scheduleIdleUnload()
         }
     }
 
@@ -179,22 +280,28 @@ final class SpeechRecognizer {
     func unloadNow() {
         guard !isSessionActive else { return }
         cancelIdleUnload()
-        partialGate.abort()
-        lock.lock()
-        samples.removeAll(keepingCapacity: false)
-        whole.removeAll(keepingCapacity: false)
-        converter = nil
-        convertBuffer = nil
-        lock.unlock()
+        abortGate.abortSession()
+        rawInbox.withLock { box in
+            box.accepting = false
+            box.chunks.removeAll(keepingCapacity: false)
+            box.current.removeAll(keepingCapacity: false)
+            box.currentRate = 0
+        }
         queue.async { [weak self] in
-            self?.freeModelsOnQueue()
+            guard let self else { return }
+            self.qSamples.removeAll(keepingCapacity: false)
+            self.qWhole.removeAll(keepingCapacity: false)
+            self.qConverter = nil
+            self.qConverterRate = 0
+            self.speculativeResult = nil
+            self.freeModelsOnQueue()
         }
     }
 
     private func scheduleIdleUnload() {
         cancelIdleUnload()
-        guard isLoaded, !isSessionActive else { return }
-        idleTimer = Timer.scheduledTimer(withTimeInterval: Self.idleUnloadDelay, repeats: false) { [weak self] _ in
+        guard isLoaded, !isSessionActive, idleUnloadDelay > 0 else { return }
+        idleTimer = Timer.scheduledTimer(withTimeInterval: idleUnloadDelay, repeats: false) { [weak self] _ in
             self?.unloadNow()
         }
     }
@@ -211,11 +318,18 @@ final class SpeechRecognizer {
         let c: OpaquePointer? = autoreleasepool {
             var cp = whisper_context_default_params()
             cp.use_gpu = true
+            #if arch(x86_64)
+            cp.flash_attn = false
+            #else
             cp.flash_attn = true
+            #endif
             return url.path.withCString { whisper_init_from_file_with_params($0, cp) }
         }
         ctx = c
         loadedURL = c != nil ? url : nil
+        cachedPromptModel = nil
+        cachedPromptText = ""
+        cachedPromptTokens = []
         let loaded = c != nil
         Self.debugLog("model load \(loaded ? "ok" : "FAILED") — \(url.lastPathComponent)")
         DispatchQueue.main.async { [weak self] in
@@ -250,6 +364,9 @@ final class SpeechRecognizer {
             if let old = ctx { whisper_free(old); ctx = nil; loadedURL = nil }
             if !keepVAD, let oldV = vadCtx { whisper_vad_free(oldV); vadCtx = nil; loadedVADPath = nil }
         }
+        cachedPromptModel = nil
+        cachedPromptText = ""
+        cachedPromptTokens = []
         if hadModel {
             malloc_zone_pressure_relief(nil, 0)
             Self.debugLog("unloaded model on idle")
@@ -263,8 +380,8 @@ final class SpeechRecognizer {
 
     // MARK: - Live Session
 
-    /// `onUpdate(text, isFinal)` gets the full best-guess transcript so far,
-    /// on main. The last call (after `endLiveSession`) has `isFinal = true`.
+    /// `onUpdate(text, isFinal)` gets the transcript on main. The last call after
+    /// `endLiveSession` has `isFinal = true`.
     func startLiveSession(config: Config, onUpdate: @escaping (String, Bool) -> Void) {
         guard let url = modelURL else { return }
         cancelIdleUnload()
@@ -272,97 +389,155 @@ final class SpeechRecognizer {
         sessionID += 1
         let id = sessionID
         isSessionActive = true
+        speculativeActive = false
+        currentConfig = config
         self.onUpdate = onUpdate
         pending = false
-        partialGate.allow(id)
+        _ = abortGate.allow(session: id)
 
-        lock.lock()
-        samples.removeAll(keepingCapacity: true)
-        whole.removeAll(keepingCapacity: true)
-        keepRecording = config.saveRecording
-        wholeLimit = config.saveRecording ? .max : Self.maxWholeSamples + 1
-        converter = nil
-        accepting = true
-        lock.unlock()
+        rawInbox.withLock { box in
+            box.chunks.removeAll(keepingCapacity: true)
+            box.current.removeAll(keepingCapacity: true)
+            if box.current.capacity < 48_000 * 3 { box.current.reserveCapacity(48_000 * 3) }
+            box.currentRate = 0
+            box.accepting = true
+        }
 
         queue.async { [weak self] in
             guard let self else { return }
+            self.qSamples.removeAll(keepingCapacity: true)
+            self.qWhole.removeAll(keepingCapacity: true)
+            self.qKeepRecording = config.saveRecording
+            self.qWholeLimit = config.saveRecording ? .max : (config.usesPeriodicPartials ? Self.maxWholeSamples + 1 : 0)
+            self.qConverter?.reset()
             self.committed = []
             self.prevHyp = []
+            self.speculativeResult = nil
             self.qSession = id
             self.qModelURL = url
-            self.qPrompt = config.prompt
-            self.qVADPath = config.vadModelPath
-            self.qLanguage = config.language
-            self.qStable = config.stablePartials
+            self.qConfig = config
             _ = self.ensureLoadedOnQueue(url)
+            if let vadPath = config.vadModelPath {
+                _ = self.ensureVADOnQueue(vadPath)
+            }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
-            self?.tick(id)
+
+        if config.usesPeriodicPartials {
+            timer = Timer.scheduledTimer(withTimeInterval: Self.liveTickInterval, repeats: true) { [weak self] _ in
+                self?.liveTick(id)
+            }
+        } else {
+            timer = Timer.scheduledTimer(withTimeInterval: Self.batchMonitorInterval, repeats: true) { [weak self] _ in
+                self?.batchMonitorTick(id)
+            }
         }
     }
 
-    /// Safe to call from the audio render thread.
-    func feed(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard accepting, buffer.frameLength > 0 else { return }
-
-        let fmt = buffer.format
-        if converter?.inputFormat != fmt {
-            converter = AVAudioConverter(from: fmt, to: Self.targetFormat)
-            converter?.sampleRateConverterQuality = AVAudioQuality.max.rawValue
-            converter?.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
-            converter?.downmix = true
+    /// Safe to call from the real-time CoreAudio thread: no resampling, no Whisper lock.
+    func feedRaw(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double) {
+        guard !samples.isEmpty, sampleRate > 0 else { return }
+        rawInbox.withLockUnchecked { box in
+            guard box.accepting else { return }
+            if box.currentRate != 0 && abs(box.currentRate - sampleRate) > 1.0 && !box.current.isEmpty {
+                box.chunks.append((box.current, box.currentRate))
+                box.current = []
+                box.currentRate = sampleRate
+            } else if box.currentRate == 0 {
+                box.currentRate = sampleRate
+            }
+            box.current.append(contentsOf: samples)
         }
-        guard let converter else { return }
-
-        let cap = AVAudioFrameCount(Double(buffer.frameLength) * Self.sampleRate / fmt.sampleRate) + 64
-        if convertBuffer == nil || convertBuffer!.frameCapacity < cap {
-            convertBuffer = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: cap)
-        }
-        guard let out = convertBuffer else { return }
-        out.frameLength = 0
-
-        var consumed = false
-        var err: NSError?
-        let status = converter.convert(to: out, error: &err) { _, inStatus in
-            if consumed { inStatus.pointee = .noDataNow; return nil }
-            consumed = true
-            inStatus.pointee = .haveData
-            return buffer
-        }
-        guard status != .error, let ch = out.floatChannelData, out.frameLength > 0 else {
-            if let err { Self.debugLog("convert error — \(err)") }
-            return
-        }
-        let converted = UnsafeBufferPointer(start: ch[0], count: Int(out.frameLength))
-        samples.append(contentsOf: converted)
-        let room = wholeLimit - whole.count
-        if room > 0 { whole.append(contentsOf: converted.prefix(room)) }
     }
 
-    /// Runs one last full decode, delivers it through the session's
-    /// `onUpdate`, then calls `onSettled` on main.
+    /// Starts a speculative final decode on Fn release while blip debounce runs.
+    /// Audio capture stays open; if Fn goes back down, call `cancelSpeculativeFinal()`.
+    func beginSpeculativeFinal() {
+        guard isSessionActive, !currentConfig.usesPeriodicPartials, !speculativeActive else { return }
+        let id = sessionID
+        let gen = abortGate.allow(session: id)
+        speculativeActive = true
+        queue.async { [weak self] in
+            guard let self, self.qSession == id else { return }
+            self.drainInboxOnQueue()
+            let snapCount = self.qSamples.count
+            guard snapCount > 0 else { return }
+            let wallStart = CFAbsoluteTimeGetCurrent()
+            let (text, timing) = self.transcribeBatchFinalOnQueue(
+                window: self.qSamples, session: id, generation: gen, wallStart: wallStart
+            )
+            if !self.abortGate.shouldAbort {
+                self.speculativeResult = SpeculativeResult(
+                    session: id, sampleCount: snapCount, text: text, timing: timing
+                )
+            }
+        }
+    }
+
+    /// Aborts a speculative final decode when Fn returns down during debounce.
+    func cancelSpeculativeFinal() {
+        guard speculativeActive else { return }
+        speculativeActive = false
+        let id = sessionID
+        abortGate.abortCurrent()
+        _ = abortGate.allow(session: id)
+        queue.async { [weak self] in
+            guard let self, self.qSession == id else { return }
+            self.speculativeResult = nil
+        }
+    }
+
+    /// Immediately aborts an active recording or in-flight transcription (e.g. Escape key).
+    func cancelLiveSession() {
+        timer?.invalidate()
+        timer = nil
+        speculativeActive = false
+        pending = false
+        onUpdate = nil
+        abortGate.abortSession()
+        rawInbox.withLock { box in
+            box.accepting = false
+            box.chunks.removeAll(keepingCapacity: false)
+            box.current.removeAll(keepingCapacity: false)
+            box.currentRate = 0
+        }
+        isSessionActive = false
+        sessionID += 1
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.qSamples.removeAll(keepingCapacity: false)
+            self.qWhole.removeAll(keepingCapacity: false)
+            self.committed = []
+            self.prevHyp = []
+            self.speculativeResult = nil
+        }
+        scheduleIdleUnload()
+    }
+
+    /// Runs one final decode (or reuses a completed/in-flight speculative decode), delivers it
+    /// through `onUpdate`, then calls `onSettled` on main.
     func endLiveSession(onSettled: (() -> Void)? = nil) {
         timer?.invalidate()
         timer = nil
-        partialGate.abort()
 
-        // Taken here, not on the queue: a new session may reset it before the queue runs.
-        lock.lock()
-        let wasAccepting = accepting
-        accepting = false
-        let tail = samples
-        let audio = whole
-        let save = keepRecording
-        samples.removeAll(keepingCapacity: false)
-        whole.removeAll(keepingCapacity: false)
-        converter = nil
-        convertBuffer = nil
-        lock.unlock()
+        let wasSpeculative = speculativeActive
+        speculativeActive = false
 
         let id = sessionID
+        let finalGen: Int
+        if wasSpeculative, let existingGen = abortGate.currentGeneration(for: id) {
+            // Keep the speculative final decode running instead of aborting and redoing it.
+            finalGen = existingGen
+        } else {
+            abortGate.abortCurrent()
+            finalGen = abortGate.allow(session: id)
+        }
+
+        let wasAccepting = rawInbox.withLock { box -> Bool in
+            let was = box.accepting
+            box.accepting = false
+            return was
+        }
+
         let deliver = onUpdate
         onUpdate = nil
         guard wasAccepting else {
@@ -372,17 +547,57 @@ final class SpeechRecognizer {
             return
         }
 
+        let wallStart = CFAbsoluteTimeGetCurrent()
         queue.async { [weak self] in
             var text = ""
+            var timing = Timing()
             if let self, self.qSession == id {
-                text = self.transcribe(final: true, whole: audio, finalWindow: tail)
-                if save {
-                    RecordingStore.save(samples: audio, sampleRate: Self.sampleRate, text: text, language: self.qLanguage)
+                self.drainInboxOnQueue()
+
+                if wasSpeculative, let spec = self.speculativeResult, spec.session == id {
+                    let extraCount = self.qSamples.count - spec.sampleCount
+                    let extraHasSpeech: Bool
+                    if extraCount > 0 {
+                        let tail = Array(self.qSamples[spec.sampleCount...])
+                        extraHasSpeech = Self.hasSpeech(tail)
+                    } else {
+                        extraHasSpeech = false
+                    }
+                    if !extraHasSpeech {
+                        text = spec.text
+                        timing = spec.timing
+                        timing.usedSpeculative = true
+                        timing.wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
+                        Self.debugLog(String(format: "speculative hit — release->done %.0f ms (enc %.0f / dec %.0f)",
+                                             timing.wallMs, timing.encodeMs, timing.decodeMs))
+                    } else {
+                        let freshGen = self.abortGate.allow(session: id)
+                        (text, timing) = self.transcribeBatchFinalOnQueue(
+                            window: self.qSamples, session: id, generation: freshGen, wallStart: wallStart
+                        )
+                    }
+                } else if self.qConfig.usesPeriodicPartials {
+                    (text, timing) = self.transcribeLiveFinalOnQueue(
+                        session: id, generation: finalGen, wallStart: wallStart
+                    )
+                } else {
+                    (text, timing) = self.transcribeBatchFinalOnQueue(
+                        window: self.qSamples, session: id, generation: finalGen, wallStart: wallStart
+                    )
                 }
+
+                if self.qKeepRecording {
+                    let rec = !self.qWhole.isEmpty ? self.qWhole : self.qSamples
+                    RecordingStore.save(samples: rec, sampleRate: Self.sampleRate, text: text, language: self.qConfig.language)
+                }
+                self.qSamples.removeAll(keepingCapacity: false)
+                self.qWhole.removeAll(keepingCapacity: false)
+                self.speculativeResult = nil
             }
             DispatchQueue.main.async {
                 if let self, id == self.sessionID {
                     self.isSessionActive = false
+                    self.lastTiming = timing
                     deliver?(text, true)
                     self.scheduleIdleUnload()
                 }
@@ -391,14 +606,35 @@ final class SpeechRecognizer {
         }
     }
 
-    // MARK: - Decoding
+    // MARK: - Benchmark Helper
 
-    private func tick(_ id: Int) {
+    /// Synchronous helper for reproducible benchmarks/tests on 16 kHz Float32 audio.
+    func transcribeForBenchmark(pcm16k: [Float], config: Config) -> (text: String, timing: Timing) {
+        guard let url = modelURL else { return ("", Timing()) }
+        return queue.sync {
+            self.qModelURL = url
+            self.qConfig = config
+            self.committed = []
+            self.prevHyp = []
+            self.qSession += 1
+            let id = self.qSession
+            let gen = self.abortGate.allow(session: id)
+            guard self.ensureLoadedOnQueue(url) else { return ("", Timing()) }
+            if let vad = config.vadModelPath { _ = self.ensureVADOnQueue(vad) }
+            let start = CFAbsoluteTimeGetCurrent()
+            return self.transcribeBatchFinalOnQueue(window: pcm16k, session: id, generation: gen, wallStart: start)
+        }
+    }
+
+    // MARK: - Periodic / Pause-Triggered Monitoring
+
+    private func liveTick(_ id: Int) {
         guard id == sessionID, !pending else { return }
         pending = true
+        let gen = abortGate.currentGeneration(for: id) ?? abortGate.allow(session: id)
         queue.async { [weak self] in
             guard let self else { return }
-            let text = self.qSession == id ? self.transcribe(final: false) : ""
+            let text = self.qSession == id ? self.transcribeLivePartialOnQueue(session: id, generation: gen) : ""
             DispatchQueue.main.async {
                 guard id == self.sessionID else { return }
                 self.pending = false
@@ -407,35 +643,160 @@ final class SpeechRecognizer {
         }
     }
 
-    /// Whisper queue only.
-    private func transcribe(final: Bool, whole: [Float] = [], finalWindow: [Float]? = nil) -> String {
-        if ctx == nil, let url = qModelURL, !ensureLoadedOnQueue(url) { return "" }
+    /// Lightweight batch monitor: resamples incoming audio incrementally while speaking, and
+    /// only invokes Whisper during long monologues (>18 s) at natural speech pauses.
+    private func batchMonitorTick(_ id: Int) {
+        guard id == sessionID, !pending, !speculativeActive else { return }
+        pending = true
+        let gen = abortGate.currentGeneration(for: id) ?? abortGate.allow(session: id)
+        queue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, id == self.sessionID else { return }
+                    self.pending = false
+                }
+            }
+            guard self.qSession == id else { return }
+            self.drainInboxOnQueue()
 
-        if final, !qStable, !committed.isEmpty, whole.count <= Self.maxWholeSamples, Self.hasSpeech(whole) {
-            let all = Self.words(decode(whole, final: true, context: []))
-            if !all.isEmpty { return all.joined(separator: " ") }
+            let seconds = Double(self.qSamples.count) / Self.sampleRate
+            guard seconds >= Self.batchPauseChunkMinSeconds else { return }
+
+            let hitCeiling = seconds >= Self.batchHardChunkMaxSeconds
+            let tailCount = min(self.qSamples.count, Int(Self.sampleRate * Self.batchTrailingSilenceSeconds))
+            let tailQuiet = tailCount > 0 && self.qSamples.suffix(tailCount).withUnsafeBufferPointer { buf in
+                vDSP.rootMeanSquare(buf) < Self.batchTrailingSilenceRMS
+            }
+            guard hitCeiling || tailQuiet else { return }
+
+            let window = self.qSamples
+            guard Self.hasSpeech(window) else {
+                self.qSamples.removeAll(keepingCapacity: true)
+                return
+            }
+            let (segs, _) = self.decodeOnQueue(
+                window, final: false, needTimestamps: false, context: self.committed, session: id, generation: gen
+            )
+            guard !self.abortGate.shouldAbort else { return }
+            let chunkWords = Self.words(segs)
+            if !chunkWords.isEmpty { self.committed += chunkWords }
+            // Keep a tiny 150 ms overlap only on forced ceiling cuts.
+            if hitCeiling {
+                let keep = min(self.qSamples.count, Int(Self.sampleRate * 0.15))
+                self.qSamples.removeFirst(self.qSamples.count - keep)
+            } else {
+                self.qSamples.removeAll(keepingCapacity: true)
+            }
         }
+    }
 
-        let window: [Float]
-        if let finalWindow {
-            window = finalWindow
+    // MARK: - Worker-Queue Audio Drain & Resampling
+
+    private func drainInboxOnQueue() {
+        let (chunks, tail, tailRate) = rawInbox.withLock { box -> ([(samples: [Float], sampleRate: Double)], [Float], Double) in
+            let c = box.chunks
+            let t = box.current
+            let r = box.currentRate
+            box.chunks.removeAll(keepingCapacity: true)
+            box.current.removeAll(keepingCapacity: true)
+            return (c, t, r)
+        }
+        for (samples, rate) in chunks where !samples.isEmpty && rate > 0 {
+            appendResampledOnQueue(samples, sourceRate: rate)
+        }
+        if !tail.isEmpty && tailRate > 0 {
+            appendResampledOnQueue(tail, sourceRate: tailRate)
+        }
+    }
+
+    private func appendResampledOnQueue(_ input: [Float], sourceRate: Double) {
+        let out16k: [Float]
+        if abs(sourceRate - Self.sampleRate) < 1.0 {
+            out16k = input
         } else {
-            lock.lock()
-            window = samples
-            lock.unlock()
+            out16k = resampleOnQueue(input, from: sourceRate)
         }
+        guard !out16k.isEmpty else { return }
+        qSamples.append(contentsOf: out16k)
+        if qWholeLimit > 0 {
+            let room = qWholeLimit - qWhole.count
+            if room > 0 { qWhole.append(contentsOf: out16k.prefix(room)) }
+        }
+    }
 
+    private func resampleOnQueue(_ input: [Float], from sourceRate: Double) -> [Float] {
+        guard let srcFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: sourceRate, channels: 1, interleaved: false
+        ) else { return [] }
+
+        if qConverter == nil || abs(qConverterRate - sourceRate) > 1.0 {
+            qConverter = AVAudioConverter(from: srcFmt, to: Self.targetFormat)
+            qConverter?.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+            qConverter?.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Normal
+            qConverterRate = sourceRate
+        }
+        guard let converter = qConverter,
+              let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: AVAudioFrameCount(input.count)),
+              let inCh = inBuf.floatChannelData else { return [] }
+
+        inBuf.frameLength = AVAudioFrameCount(input.count)
+        input.withUnsafeBufferPointer { inCh[0].update(from: $0.baseAddress!, count: input.count) }
+
+        let expectedOut = AVAudioFrameCount(Double(input.count) * Self.sampleRate / sourceRate) + 64
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: expectedOut) else { return [] }
+
+        var consumed = false
+        var err: NSError?
+        let status = converter.convert(to: outBuf, error: &err) { _, inStatus in
+            if consumed { inStatus.pointee = .noDataNow; return nil }
+            consumed = true
+            inStatus.pointee = .haveData
+            return inBuf
+        }
+        guard status != .error, let outCh = outBuf.floatChannelData, outBuf.frameLength > 0 else {
+            if let err { Self.debugLog("resample error — \(err)") }
+            return []
+        }
+        return Array(UnsafeBufferPointer(start: outCh[0], count: Int(outBuf.frameLength)))
+    }
+
+    // MARK: - Decoding Paths (Whisper Queue Only)
+
+    private func transcribeBatchFinalOnQueue(
+        window: [Float], session: Int, generation: Int, wallStart: CFAbsoluteTime
+    ) -> (String, Timing) {
+        if ctx == nil, let url = qModelURL, !ensureLoadedOnQueue(url) { return ("", Timing()) }
+        var tailWords: [String] = []
+        var timing = Timing()
+        if Self.hasSpeech(window) {
+            let (segs, t) = decodeOnQueue(
+                window, final: true, needTimestamps: false, context: committed, session: session, generation: generation
+            )
+            tailWords = Self.words(segs)
+            timing = t
+        }
+        timing.wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
+        let all = TranscriptRepair.collapseRepeats(committed + tailWords)
+        return (all.joined(separator: " "), timing)
+    }
+
+    private func transcribeLivePartialOnQueue(session: Int, generation: Int) -> String {
+        if ctx == nil, let url = qModelURL, !ensureLoadedOnQueue(url) { return "" }
+        drainInboxOnQueue()
+
+        let window = qSamples
         var hyp: [String] = []
         if Self.hasSpeech(window) {
-            let segs = decode(window, final: final, context: committed)
-            if !final, Double(window.count) / Self.sampleRate > Self.maxWindowSeconds,
-               segs.count > 1, let last = segs.last, last.t0 > 0 {
+            let needTrim = Double(window.count) / Self.sampleRate > Self.maxLiveWindowSeconds
+            let (segs, _) = decodeOnQueue(
+                window, final: false, needTimestamps: needTrim, context: committed, session: session, generation: generation
+            )
+            if needTrim, segs.count > 1, let last = segs.last, last.t0 > 0 {
                 let head = Self.words(segs.dropLast())
                 committed += head
                 let cut = min(window.count, Int(Double(last.t0) / 100 * Self.sampleRate))
-                lock.lock()
-                samples.removeFirst(min(cut, samples.count))
-                lock.unlock()
+                qSamples.removeFirst(min(cut, qSamples.count))
                 hyp = Self.words([last])
                 prevHyp = Array(prevHyp.dropFirst(head.count))
             } else {
@@ -444,46 +805,70 @@ final class SpeechRecognizer {
         }
 
         var shown = hyp
-        if !final, qStable {
+        if qConfig.stablePartials {
             shown = Array(hyp.prefix(TranscriptRepair.agreedPrefix(prevHyp, hyp)))
             if !hyp.isEmpty { prevHyp = hyp }
-        } else if !final {
-            // The trailing word of a partial is often cut mid-utterance; hold it back.
+        } else {
             shown = Array(hyp.dropLast())
         }
         return (committed + shown).joined(separator: " ")
     }
 
-    private func decode(_ window: [Float], final: Bool, context: [String]) -> [Segment] {
-        guard let ctx else { return [] }
-        if !final, !partialGate.begin(qSession) { return [] }
+    private func transcribeLiveFinalOnQueue(
+        session: Int, generation: Int, wallStart: CFAbsoluteTime
+    ) -> (String, Timing) {
+        if ctx == nil, let url = qModelURL, !ensureLoadedOnQueue(url) { return ("", Timing()) }
+        if !qConfig.stablePartials, !committed.isEmpty, qWhole.count <= Self.maxWholeSamples, Self.hasSpeech(qWhole) {
+            let (segs, t0) = decodeOnQueue(
+                qWhole, final: true, needTimestamps: false, context: [], session: session, generation: generation
+            )
+            var t = t0
+            t.wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
+            let all = Self.words(segs)
+            if !all.isEmpty { return (all.joined(separator: " "), t) }
+        }
+        return transcribeBatchFinalOnQueue(window: qSamples, session: session, generation: generation, wallStart: wallStart)
+    }
 
+    private func decodeOnQueue(
+        _ window: [Float], final: Bool, needTimestamps: Bool, context: [String], session: Int, generation: Int
+    ) -> ([Segment], Timing) {
+        guard let ctx else { return ([], Timing()) }
+        guard abortGate.begin(session: session, generation: generation) else { return ([], Timing()) }
+
+        var timing = Timing()
+        timing.audioSeconds = Double(window.count) / Self.sampleRate
+
+        let rawRMS = vDSP.rootMeanSquare(window)
         let conditioned = Self.condition(window)
-        guard let (speech, slices) = extractSpeechOnQueue(conditioned) else { return [] }
+        guard let (speech, slices) = extractSpeechOnQueue(conditioned) else { return ([], timing) }
+        let speechSeconds = Double(speech.count) / Self.sampleRate
+        timing.speechSeconds = speechSeconds
+
         var pcm = speech
         if pcm.count < Self.minDecodeSamples {
             pcm.append(contentsOf: repeatElement(0, count: Self.minDecodeSamples - pcm.count))
         }
 
-        // Beam search on the final pass only: more accurate but slower, and
-        // partials have to keep up with the tick.
-        var p = whisper_full_default_params(final ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY)
-        if final {
+        let useBeam = final && qConfig.beamSearch
+        var p = whisper_full_default_params(useBeam ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY)
+        if useBeam {
             p.beam_search.beam_size = Self.beamSize
+        } else if final {
+            p.greedy.best_of = 1
+            // Keep whisper.cpp default temperature_inc (0.2) active so repetition/entropy fallback still works.
         } else {
             p.greedy.best_of = 1
             p.temperature_inc = 0
-            p.abort_callback = Self.abortCallback
-            p.abort_callback_user_data = Unmanaged.passUnretained(partialGate).toOpaque()
         }
+        p.abort_callback = Self.abortCallback
+        p.abort_callback_user_data = Unmanaged.passUnretained(abortGate).toOpaque()
         p.n_threads = Self.threads
         p.audio_ctx = Self.audioContext(forSampleCount: pcm.count)
-        // "en" makes Whisper translate Hindi speech; "hi" keeps the words as spoken.
-        p.language = UnsafePointer(qLanguage == .english ? Self.language : Self.hindi)
-        let tail = qLanguage == .english ? context.suffix(Self.contextWords).joined(separator: " ") : ""
-        let prompt = tail.isEmpty ? qPrompt : "\(qPrompt) \(tail)"
+        p.language = UnsafePointer(qConfig.language == .english ? Self.language : Self.hindi)
         p.translate = false
         p.no_context = true
+        p.no_timestamps = !needTimestamps
         p.single_segment = false
         p.print_special = false
         p.print_progress = false
@@ -493,36 +878,105 @@ final class SpeechRecognizer {
         p.suppress_nst = true
         p.no_speech_thold = Self.noSpeechProb
 
+        let tail = qConfig.language == .english ? context.suffix(Self.contextWords).joined(separator: " ") : ""
+        let promptStr = tail.isEmpty ? qConfig.prompt : "\(qConfig.prompt) \(tail)"
+        let promptTokens = promptTokensOnQueue(ctx: ctx, prompt: promptStr)
+
+        whisper_reset_timings(ctx)
         let rc: Int32 = autoreleasepool {
-            prompt.withCString { cp in
-                p.initial_prompt = cp
+            promptTokens.withUnsafeBufferPointer { tokBuf in
+                p.initial_prompt = nil
+                p.prompt_tokens = tokBuf.isEmpty ? nil : tokBuf.baseAddress
+                p.prompt_n_tokens = Int32(tokBuf.count)
                 return pcm.withUnsafeBufferPointer { whisper_full(ctx, p, $0.baseAddress, Int32($0.count)) }
             }
         }
+        if let wt = whisper_get_timings(ctx) {
+            timing.encodeMs = wt.pointee.encode_ms
+            timing.decodeMs = wt.pointee.decode_ms
+            timing.promptMs = wt.pointee.prompt_ms
+        }
         guard rc == 0 else {
-            if final || !partialGate.shouldAbort { Self.debugLog("whisper_full failed rc=\(rc)") }
-            return []
+            if !abortGate.shouldAbort { Self.debugLog("whisper_full failed rc=\(rc)") }
+            return ([], timing)
         }
 
-        return (0..<whisper_full_n_segments(ctx)).compactMap { i in
-            guard whisper_full_get_segment_no_speech_prob(ctx, i) < Self.noSpeechProb,
-                  let cstr = whisper_full_get_segment_text(ctx, i) else { return nil }
+        let nSeg = whisper_full_n_segments(ctx)
+        var segments: [Segment] = []
+        segments.reserveCapacity(Int(nSeg))
+        for i in 0..<nSeg {
+            let nsp = whisper_full_get_segment_no_speech_prob(ctx, i)
+            guard nsp < Self.noSpeechProb,
+                  let cstr = whisper_full_get_segment_text(ctx, i) else { continue }
             let raw = String(cString: cstr).trimmingCharacters(in: .whitespacesAndNewlines)
-            let text = qLanguage == .hinglish ? Hinglish.romanize(raw) : raw
-            guard !text.isEmpty, !Self.isNonSpeechTag(text) else { return nil }
-            let rawT0 = whisper_full_get_segment_t0(ctx, i)
-            let t0 = slices.isEmpty ? rawT0 : Self.mapToOriginalCentiseconds(rawT0, slices: slices)
-            return Segment(text: text, t0: t0)
+            let text = qConfig.language == .hinglish ? Hinglish.romanize(raw) : raw
+            guard !text.isEmpty, !Self.isNonSpeechTag(text) else { continue }
+            if TranscriptRepair.isPhantomHallucination(
+                text, speechSeconds: speechSeconds, noSpeechProb: nsp, rawRMS: rawRMS
+            ) {
+                Self.debugLog("dropped phantom: \(text)")
+                continue
+            }
+            if TranscriptRepair.isPromptEcho(
+                text, vocabulary: qConfig.vocabulary, basePrompt: qConfig.basePrompt,
+                speechSeconds: speechSeconds, noSpeechProb: nsp
+            ) {
+                Self.debugLog("dropped prompt echo: \(text)")
+                continue
+            }
+            let rawT0 = needTimestamps ? whisper_full_get_segment_t0(ctx, i) : 0
+            let t0 = (!needTimestamps || slices.isEmpty) ? rawT0 : Self.mapToOriginalCentiseconds(rawT0, slices: slices)
+            segments.append(Segment(text: text, t0: t0, noSpeechProb: nsp))
         }
+        return (segments, timing)
     }
 
-    /// Runs cached Silero VAD and concatenates speech segments with overlap padding.
+    /// Pre-tokenizes the prompt once per (model, prompt), enforcing whisper's `<= 223` token ceiling.
+    private func promptTokensOnQueue(ctx: OpaquePointer, prompt: String) -> [whisper_token] {
+        if cachedPromptModel == loadedURL, cachedPromptText == prompt {
+            return cachedPromptTokens
+        }
+        guard !prompt.isEmpty else {
+            cachedPromptModel = loadedURL
+            cachedPromptText = ""
+            cachedPromptTokens = []
+            return []
+        }
+        let maxPromptTokens = max(1, Int(whisper_n_text_ctx(ctx)) / 2 - 1)
+        let cap = max(512, prompt.utf8.count + 16)
+        var buf = [whisper_token](repeating: 0, count: cap)
+        let n = prompt.withCString { cstr in
+            whisper_tokenize(ctx, cstr, &buf, Int32(buf.count))
+        }
+        let tokens: [whisper_token]
+        if n > 0 {
+            tokens = Array(buf.prefix(min(Int(n), maxPromptTokens)))
+        } else if n < 0 {
+            var bigger = [whisper_token](repeating: 0, count: Int(-n) + 1)
+            let n2 = prompt.withCString { whisper_tokenize(ctx, $0, &bigger, Int32(bigger.count)) }
+            tokens = n2 > 0 ? Array(bigger.prefix(min(Int(n2), maxPromptTokens))) : []
+        } else {
+            tokens = []
+        }
+        cachedPromptModel = loadedURL
+        cachedPromptText = prompt
+        cachedPromptTokens = tokens
+        return tokens
+    }
+
+    /// Runs cached Silero VAD with tuned thresholds and concatenates speech segments with padding.
     /// Returns nil when VAD confirms there is no speech in `pcm`.
     private func extractSpeechOnQueue(_ pcm: [Float]) -> ([Float], [VADSlice])? {
-        guard let path = qVADPath, let vctx = ensureVADOnQueue(path) else {
+        guard let path = qConfig.vadModelPath, let vctx = ensureVADOnQueue(path) else {
             return (pcm, [])
         }
-        let vp = whisper_vad_default_params()
+        var vp = whisper_vad_default_params()
+        vp.threshold = 0.35
+        vp.min_speech_duration_ms = 200
+        vp.min_silence_duration_ms = 500
+        vp.speech_pad_ms = 300
+        vp.samples_overlap = 0.1
+
         guard let segs = pcm.withUnsafeBufferPointer({
             whisper_vad_segments_from_samples(vctx, vp, $0.baseAddress, Int32($0.count))
         }) else { return (pcm, []) }
@@ -581,8 +1035,7 @@ final class SpeechRecognizer {
     // MARK: - Input Conditioning
 
     /// High-pass (rumble, fan and mains hum), then raise quiet input towards
-    /// speech level without clipping. Whisper and Silero VAD both do worse on
-    /// very quiet audio. Loud input is left alone.
+    /// speech level without clipping. Loud input is left alone.
     private static func condition(_ x: [Float]) -> [Float] {
         guard !x.isEmpty,
               var hp = vDSP.Biquad(coefficients: highPass, channelCount: 1, sectionCount: 1, ofType: Float.self)

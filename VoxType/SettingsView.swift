@@ -79,6 +79,23 @@ private struct GeneralTab: View {
                     ForEach(HotkeyChoice.allCases) { Text($0.title).tag($0.rawValue) }
                 }
                 Toggle("Hands-free: double-tap to start, tap to stop", isOn: $s.handsFree)
+                Text("Press Esc while recording or working to cancel immediately.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if s.hotkey == .fn && HotkeyManager.hasConflictingFnSystemSetting {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Set “Press 🌐 key to” → “Do Nothing” in Keyboard Settings to avoid Emoji or Dictation popups.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Keyboard Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
             Section("Recognition") {
                 Picker("Language", selection: $s.language) {
@@ -90,6 +107,20 @@ private struct GeneralTab: View {
                 if s.liveTyping {
                     Text("Voice commands, snippets, and app styles apply only when live typing is off.")
                         .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Toggle("Live HUD preview (uses more GPU)", isOn: $s.livePreview)
+                    Text("Off decodes once on key release for lowest latency and battery usage.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Toggle("High accuracy (beam search)", isOn: $s.beamSearch)
+                Text("Fast greedy decoding is the default. Enable beam search for difficult accents at higher latency.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Unload model when idle", selection: $s.idleUnloadMinutes) {
+                    Text("2 minutes").tag(2)
+                    Text("5 minutes").tag(5)
+                    Text("10 minutes").tag(10)
+                    Text("15 minutes").tag(15)
+                    Text("Never (sleep only)").tag(0)
                 }
             }
             Section("Text") {
@@ -97,12 +128,23 @@ private struct GeneralTab: View {
                 Toggle("Voice commands", isOn: $s.voiceCommands)
                 Text("Say “new line”, “new paragraph”, “full stop”, “comma”, “question mark”. Say only “delete that” or “undo” to edit.")
                     .font(.caption).foregroundStyle(.secondary)
+                Picker("Clipboard restore delay", selection: $s.pasteRestoreDelayMs) {
+                    Text("0.6 s (fast)").tag(600)
+                    Text("1.0 s (default)").tag(1000)
+                    Text("1.5 s").tag(1500)
+                    Text("2.5 s (remote / VNC)").tag(2500)
+                    Text("5.0 s (slow remote)").tag(5000)
+                }
             }
             Section("Microphone") {
                 Picker("Input", selection: $s.micUID) {
                     Text("System Default").tag("")
                     ForEach(devices) { Text($0.name).tag($0.uid) }
                 }
+                Toggle("Prefer built-in mic with Bluetooth headphones", isOn: $s.preferBuiltInMicOnBluetooth)
+                    .disabled(!s.micUID.isEmpty)
+                Text("Keeps Bluetooth headphones in stereo audio mode instead of switching to muffled call quality.")
+                    .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button(mic.running ? "Stop Test" : "Test") {
                         mic.running ? mic.stop() : mic.start(uid: s.micUID)
@@ -126,6 +168,7 @@ private struct GeneralTab: View {
                 }
             }
             Section("App") {
+                Toggle("Save encrypted dictation history", isOn: $s.saveHistory)
                 Toggle("Sound feedback", isOn: $s.soundFeedback)
                 Toggle("Launch at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { on in
@@ -424,7 +467,7 @@ private struct HistoryTab: View {
                     Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.text, forType: .string) }
                 }
             }
-            Text("History stays on this Mac (\(h.entries.count) items).").font(.caption).foregroundStyle(.secondary)
+            Text("History is encrypted on this Mac with AES-256-GCM (\(h.entries.count) items).").font(.caption).foregroundStyle(.secondary)
         }
     }
 

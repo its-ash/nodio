@@ -104,6 +104,7 @@ final class PermissionMonitor: ObservableObject {
 
     @Published private(set) var mic: Mic = .unknown
     @Published private(set) var accessibility = false
+    @Published private(set) var fnConflict = false
 
     private var timer: Timer?
 
@@ -132,6 +133,13 @@ final class PermissionMonitor: ObservableObject {
         default: mic = .unknown
         }
         accessibility = AXIsProcessTrusted()
+        fnConflict = HotkeyManager.hasConflictingFnSystemSetting
+    }
+
+    func openKeyboardSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func requestMic() {
@@ -207,6 +215,19 @@ struct OnboardingView: View {
                     done: models.phase == .ready
                 ) {
                     modelAction
+                }
+                if settings.hotkey == .fn {
+                    Divider()
+                    StepRow(
+                        icon: "globe",
+                        title: "Fn / Globe key (recommended)",
+                        detail: perms.fnConflict
+                            ? "Set “Press 🌐 key to” → “Do Nothing” in Keyboard Settings so macOS does not show Emoji or Dictation."
+                            : "macOS Globe key is set to Do Nothing.",
+                        done: !perms.fnConflict
+                    ) {
+                        Button("Keyboard") { perms.openKeyboardSettings() }
+                    }
                 }
             }
             .padding(.horizontal, 14)

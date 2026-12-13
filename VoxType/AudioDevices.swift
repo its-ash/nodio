@@ -8,6 +8,46 @@ struct InputDevice: Identifiable, Hashable {
     let id: AudioDeviceID
     let uid: String
     let name: String
+    let transportType: UInt32
+
+    var isBluetooth: Bool {
+        transportType == kAudioDeviceTransportTypeBluetooth
+            || transportType == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    var isBuiltIn: Bool {
+        transportType == kAudioDeviceTransportTypeBuiltIn
+    }
+}
+
+/// Observes CoreAudio device list and default-input changes using property listener blocks.
+final class AudioDeviceObserver {
+    private let queue: DispatchQueue
+    private let block: AudioObjectPropertyListenerBlock
+    private var devicesAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var defaultInputAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+
+    init(queue: DispatchQueue = .main, onChange: @escaping () -> Void) {
+        self.queue = queue
+        self.block = { _, _ in onChange() }
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        AudioObjectAddPropertyListenerBlock(sys, &devicesAddr, queue, block)
+        AudioObjectAddPropertyListenerBlock(sys, &defaultInputAddr, queue, block)
+    }
+
+    deinit {
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        AudioObjectRemovePropertyListenerBlock(sys, &devicesAddr, queue, block)
+        AudioObjectRemovePropertyListenerBlock(sys, &defaultInputAddr, queue, block)
+    }
 }
 
 enum AudioDevices {
@@ -27,7 +67,7 @@ enum AudioDevices {
             guard inputChannels(id) > 0,
                   let uid = string(id, kAudioDevicePropertyDeviceUID),
                   let name = string(id, kAudioObjectPropertyName) else { return nil }
-            return InputDevice(id: id, uid: uid, name: name)
+            return InputDevice(id: id, uid: uid, name: name, transportType: transportType(id))
         }
     }
 
@@ -35,10 +75,51 @@ enum AudioDevices {
         uid.isEmpty ? nil : inputs().first { $0.uid == uid }
     }
 
+    static func defaultInputDevice() -> InputDevice? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var id: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id) == noErr,
+              id != kAudioObjectUnknown else { return nil }
+        return inputs().first { $0.id == id }
+    }
+
+    /// Resolves the input device to use. When System Default is a Bluetooth headset and
+    /// `preferBuiltInOnBluetooth` is enabled, pins the built-in mic so A2DP stereo output
+    /// does not drop to muffled mono HFP with a profile-switch stall.
+    static func resolveInput(uid: String, preferBuiltInOnBluetooth: Bool) -> (device: InputDevice?, isBluetooth: Bool) {
+        if !uid.isEmpty {
+            if let dev = device(uid: uid) { return (dev, dev.isBluetooth) }
+            // Saved device unplugged — fall back safely to default resolution below.
+        }
+        let def = defaultInputDevice()
+        if preferBuiltInOnBluetooth, def?.isBluetooth == true,
+           let builtIn = inputs().first(where: \.isBuiltIn) {
+            return (builtIn, false)
+        }
+        return (nil, def?.isBluetooth ?? false)
+    }
+
+    private static func transportType(_ id: AudioDeviceID) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return 0 }
+        return value
+    }
+
     private static func inputChannels(_ id: AudioDeviceID) -> Int {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeInput,
+            mScope: kAudioObjectPropertyScopeInput,
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
@@ -74,9 +155,16 @@ enum AudioDevices {
     /// RMS level of a buffer mapped from -50…0 dB to 0…1.
     static func level(_ buffer: AVAudioPCMBuffer) -> Float {
         guard let ch = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
-        let rms = vDSP.rootMeanSquare(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
+        return level(mono: UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength))).level
+    }
+
+    /// RMS level (0…1) and absolute peak for mono Float32 samples.
+    static func level(mono: UnsafeBufferPointer<Float>) -> (level: Float, peak: Float) {
+        guard !mono.isEmpty else { return (0, 0) }
+        let rms = vDSP.rootMeanSquare(mono)
+        let peak = vDSP.maximumMagnitude(mono)
         let db = 20 * log10(rms + 1e-8)
-        return max(0, min(1, (db + 50) / 50))
+        return (max(0, min(1, (db + 50) / 50)), peak)
     }
 }
 
@@ -91,7 +179,10 @@ final class MicTester: ObservableObject {
     func start(uid: String) {
         stop()
         let e = AVAudioEngine()
-        AudioDevices.select(AudioDevices.device(uid: uid), on: e)
+        let resolved = AudioDevices.resolveInput(
+            uid: uid, preferBuiltInOnBluetooth: AppSettings.shared.preferBuiltInMicOnBluetooth
+        )
+        AudioDevices.select(resolved.device, on: e)
         let fmt = e.inputNode.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else { error = "No input available"; return }
         e.inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
@@ -104,15 +195,20 @@ final class MicTester: ObservableObject {
             running = true
             error = nil
         } catch {
+            e.stop()
             e.inputNode.removeTap(onBus: 0)
+            e.reset()
             self.error = error.localizedDescription
         }
     }
 
     func stop() {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
+        if let e = engine {
+            engine = nil
+            e.stop()
+            e.inputNode.removeTap(onBus: 0)
+            e.reset()
+        }
         running = false
         level = 0
     }

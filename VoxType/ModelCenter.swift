@@ -64,6 +64,13 @@ final class ModelCenter: ObservableObject {
         settings.$vad.dropFirst().removeDuplicates()
             .sink { [weak self] on in if on { DispatchQueue.main.async { self?.vad.prepare() } } }
             .store(in: &bag)
+        recognizer.setIdleUnloadDelay(settings.idleUnloadSeconds)
+        settings.$idleUnloadMinutes.dropFirst().removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                DispatchQueue.main.async { self.recognizer.setIdleUnloadDelay(self.settings.idleUnloadSeconds) }
+            }
+            .store(in: &bag)
     }
 
     var active: WhisperModelStore { stores[settings.modelID] ?? stores[ModelFile.turbo.id]! }

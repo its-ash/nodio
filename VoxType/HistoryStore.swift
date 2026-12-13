@@ -1,6 +1,9 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
+import IOKit
+import Security
 import UniformTypeIdentifiers
 
 struct HistoryEntry: Codable, Identifiable, Equatable {
@@ -11,26 +14,33 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let seconds: Double
 }
 
-/// On-device dictation history and usage stats, stored as JSON in Application Support.
+/// On-device dictation history and usage stats, encrypted with AES-256-GCM at rest.
 final class HistoryStore: ObservableObject {
     static let shared = HistoryStore()
 
     private static let maxEntries = 1000
     private static let typingWPM = 40.0
+    private static let keyInfo = Data("com.nodio.history.aes256gcm.v1".utf8)
 
     @Published private(set) var entries: [HistoryEntry] = []
 
-    private let url: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("Nodio/history.json")
-    }()
+    private let directory: URL
+    private let encryptedURL: URL
+    private let legacyPlainURL: URL
+    private let saltURL: URL
     private let io = DispatchQueue(label: "com.nodio.history", qos: .utility)
 
-    private init() {
-        if let data = try? Data(contentsOf: url),
-           let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
-            entries = list
-        }
+    private static var defaultDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Nodio", isDirectory: true)
+    }
+
+    init(directory: URL = HistoryStore.defaultDirectory) {
+        self.directory = directory
+        encryptedURL = directory.appendingPathComponent("history.enc")
+        legacyPlainURL = directory.appendingPathComponent("history.json")
+        saltURL = directory.appendingPathComponent(".history.salt")
+        loadInitial()
     }
 
     // MARK: - Mutations (main thread)
@@ -50,16 +60,91 @@ final class HistoryStore: ObservableObject {
 
     func clear() {
         entries.removeAll()
-        persist()
+        let encURL = encryptedURL, plainURL = legacyPlainURL
+        io.async {
+            try? FileManager.default.removeItem(at: encURL)
+            try? FileManager.default.removeItem(at: plainURL)
+        }
     }
 
-    private func persist() {
-        let snapshot = entries, url = url
-        io.async {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? data.write(to: url, options: [.atomic, .completeFileProtection])
+    func flushForTesting() {
+        io.sync {}
+    }
+
+    private func loadInitial() {
+        if let cipher = try? Data(contentsOf: encryptedURL),
+           let key = loadKey(createIfMissing: false),
+           let box = try? AES.GCM.SealedBox(combined: cipher),
+           let plain = try? AES.GCM.open(box, using: key),
+           let list = try? JSONDecoder().decode([HistoryEntry].self, from: plain) {
+            entries = list
+            return
         }
+        // Migrate legacy plaintext history.json → AES-256-GCM history.enc
+        if let data = try? Data(contentsOf: legacyPlainURL),
+           let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
+            entries = list
+            persist(removeLegacyAfterWrite: true)
+        }
+    }
+
+    private func persist(removeLegacyAfterWrite: Bool = false) {
+        let snapshot = entries
+        let dir = directory, encURL = encryptedURL, plainURL = legacyPlainURL
+        io.async { [weak self] in
+            guard let self else { return }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard let key = self.loadKey(createIfMissing: true),
+                  let plain = try? JSONEncoder().encode(snapshot),
+                  let sealed = try? AES.GCM.seal(plain, using: key),
+                  let combined = sealed.combined else { return }
+            do {
+                try combined.write(to: encURL, options: [.atomic])
+                Self.restrictPermissions(encURL)
+                if removeLegacyAfterWrite {
+                    try? FileManager.default.removeItem(at: plainURL)
+                }
+            } catch {}
+        }
+    }
+
+    private func loadKey(createIfMissing: Bool) -> SymmetricKey? {
+        let fm = FileManager.default
+        let salt: Data
+        if let existing = try? Data(contentsOf: saltURL), existing.count == 32 {
+            salt = existing
+        } else if createIfMissing {
+            var bytes = [UInt8](repeating: 0, count: 32)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
+            salt = Data(bytes)
+            try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard (try? salt.write(to: saltURL, options: [.atomic])) != nil else { return nil }
+            Self.restrictPermissions(saltURL)
+        } else {
+            return nil
+        }
+        let ikm = SymmetricKey(data: Data(Self.machineKeyMaterial().utf8))
+        return HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: Self.keyInfo, outputByteCount: 32)
+    }
+
+    private static func restrictPermissions(_ url: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
+    }
+
+    private static func machineKeyMaterial() -> String {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        if service != 0 {
+            defer { IOObjectRelease(service) }
+            if let prop = IORegistryEntryCreateCFProperty(service, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+               !prop.isEmpty {
+                return prop
+            }
+        }
+        return "nodio-local-\(NSUserName())"
     }
 
     // MARK: - Export

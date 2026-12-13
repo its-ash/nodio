@@ -147,9 +147,15 @@ final class AppSettings: ObservableObject {
     @Published var soundFeedback: Bool { didSet { d.set(soundFeedback, forKey: Self.p + "soundFeedback") } }
     @Published var autoFormat: Bool { didSet { d.set(autoFormat, forKey: Self.p + "autoFormat") } }
     @Published var liveTyping: Bool { didSet { d.set(liveTyping, forKey: Self.p + "liveTyping") } }
+    @Published var livePreview: Bool { didSet { d.set(livePreview, forKey: Self.p + "livePreview") } }
+    @Published var beamSearch: Bool { didSet { d.set(beamSearch, forKey: Self.p + "beamSearch") } }
     @Published var voiceCommands: Bool { didSet { d.set(voiceCommands, forKey: Self.p + "voiceCommands") } }
     @Published var language: DictationLanguage { didSet { d.set(language.rawValue, forKey: Self.p + "language") } }
     @Published var vad: Bool { didSet { d.set(vad, forKey: Self.p + "vad") } }
+    @Published var idleUnloadMinutes: Int { didSet { d.set(idleUnloadMinutes, forKey: Self.p + "idleUnloadMinutes") } }
+    @Published var pasteRestoreDelayMs: Int { didSet { d.set(pasteRestoreDelayMs, forKey: Self.p + "pasteRestoreDelayMs") } }
+    @Published var preferBuiltInMicOnBluetooth: Bool { didSet { d.set(preferBuiltInMicOnBluetooth, forKey: Self.p + "preferBuiltInMicOnBluetooth") } }
+    @Published var saveHistory: Bool { didSet { d.set(saveHistory, forKey: Self.p + "saveHistory") } }
     @Published var autoUpdateCheck: Bool { didSet { d.set(autoUpdateCheck, forKey: Self.p + "autoUpdateCheck") } }
     @Published var autoInstallUpdates: Bool { didSet { d.set(autoInstallUpdates, forKey: Self.p + "autoInstallUpdates") } }
     @Published var handsFree: Bool { didSet { d.set(handsFree, forKey: Self.p + "handsFree") } }
@@ -163,6 +169,8 @@ final class AppSettings: ObservableObject {
 
     var hotkey: HotkeyChoice { HotkeyChoice(rawValue: hotkeyRaw) ?? .fn }
     var model: ModelFile { ModelFile.speech(id: modelID) }
+    var idleUnloadSeconds: TimeInterval { TimeInterval(max(0, min(60, idleUnloadMinutes)) * 60) }
+    var pasteRestoreDelay: TimeInterval { TimeInterval(max(600, min(5000, pasteRestoreDelayMs))) / 1000.0 }
 
     /// Words from the vocabulary box, one per line or comma.
     var vocabularyTerms: [String] {
@@ -174,14 +182,21 @@ final class AppSettings: ObservableObject {
     private init() {
         let d = UserDefaults.standard
         func bool(_ k: String, _ def: Bool) -> Bool { d.object(forKey: Self.p + k) as? Bool ?? def }
+        func integer(_ k: String, _ def: Int) -> Int { d.object(forKey: Self.p + k) as? Int ?? def }
         soundFeedback = bool("soundFeedback", true)
         autoFormat = bool("autoFormat", true)
         liveTyping = bool("liveTyping", false)
+        livePreview = bool("livePreview", false)
+        beamSearch = bool("beamSearch", false)
         voiceCommands = bool("voiceCommands", true)
         let lang = d.string(forKey: Self.p + "language")
         language = lang == "hindi" ? .hinglish
             : lang.flatMap(DictationLanguage.init(rawValue:)) ?? (bool("hinglish", false) ? .hinglish : .english)
         vad = bool("vad", true)
+        idleUnloadMinutes = max(0, min(60, integer("idleUnloadMinutes", 10)))
+        pasteRestoreDelayMs = max(600, min(5000, integer("pasteRestoreDelayMs", 1000)))
+        preferBuiltInMicOnBluetooth = bool("preferBuiltInMicOnBluetooth", true)
+        saveHistory = bool("saveHistory", true)
         autoUpdateCheck = bool("autoUpdateCheck", true)
         autoInstallUpdates = bool("autoInstallUpdates", true)
         handsFree = bool("handsFree", true)

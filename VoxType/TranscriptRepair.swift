@@ -38,6 +38,80 @@ enum TranscriptRepair {
         zip(a, b).prefix(while: { key($0.0) == key($0.1) }).count
     }
 
+    private static let alwaysPhantoms: Set<String> = [
+        "thanks for watching", "thank you for watching",
+        "thanks for listening", "thank you for listening",
+        "please subscribe", "like and subscribe", "subscribe",
+        "subtitles by", "translated by", "captions by", "transcribed by",
+        "amara org", "mbc", "mbc news", "beep", "applause", "music",
+        "silence", "blank audio", "foreign",
+    ]
+
+    private static let phantomPrefixes: [String] = [
+        "subtitles by ", "translated by ", "captions by ", "transcribed by ",
+        "thanks for watching ", "thank you for watching ", "amara org ",
+    ]
+
+    private static let shortSilencePhantoms: Set<String> = [
+        "thank you", "thank you very much", "thank you so much",
+        "thanks", "you", "bye", "bye bye", "goodbye",
+    ]
+
+    /// Detects common Whisper silence/noise hallucinations without dropping genuine loud speech.
+    static func isPhantomHallucination(
+        _ text: String, speechSeconds: Double, noSpeechProb: Float, rawRMS: Float
+    ) -> Bool {
+        let normalized = normalizePhrase(text)
+        guard !normalized.isEmpty else { return true }
+
+        if alwaysPhantoms.contains(normalized), (speechSeconds < 3.0 || noSpeechProb > 0.25) {
+            return true
+        }
+        if phantomPrefixes.contains(where: { normalized.hasPrefix($0) }),
+           (speechSeconds < 4.0 || noSpeechProb > 0.25) {
+            return true
+        }
+        if shortSilencePhantoms.contains(normalized), speechSeconds < 1.5 {
+            if speechSeconds < 0.45 || noSpeechProb > 0.25 || rawRMS < 0.012 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Detects segments where Whisper echoes the initial prompt or glossary terms over noise.
+    static func isPromptEcho(
+        _ text: String, vocabulary: [String], basePrompt: String, speechSeconds: Double, noSpeechProb: Float
+    ) -> Bool {
+        let words = normalizePhrase(text).split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return true }
+        let phrase = words.joined(separator: " ")
+
+        if words.count >= 3, (speechSeconds < 2.5 || noSpeechProb > 0.25) {
+            let promptNorm = normalizePhrase(basePrompt)
+            if promptNorm.contains(phrase) { return true }
+        }
+
+        if phrase.hasPrefix("terms "), !vocabulary.isEmpty {
+            let rest = words.dropFirst()
+            let vocabWords = Set(vocabulary.flatMap { normalizePhrase($0).split(separator: " ").map(String.init) })
+            if !rest.isEmpty && rest.allSatisfy({ vocabWords.contains($0) }) { return true }
+        }
+
+        if words.count >= 2, !vocabulary.isEmpty, (speechSeconds < 1.8 || noSpeechProb > 0.30) {
+            let vocabWords = Set(vocabulary.flatMap { normalizePhrase($0).split(separator: " ").map(String.init) })
+            if words.allSatisfy({ vocabWords.contains($0) }) { return true }
+        }
+        return false
+    }
+
+    private static func normalizePhrase(_ s: String) -> String {
+        s.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
     static func applyVocabulary(_ text: String, terms: [String], fuzzy: Bool, isWord: (String) -> Bool) -> String {
         let vocab = terms.compactMap { raw -> Term? in
             let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -39,7 +39,8 @@ struct FloatingHUDView: View {
             let lines = min(maxLines, max(1, Int((textWidth / (w - chrome)).rounded(.up))))
             return CGSize(width: w, height: max(36, CGFloat(lines) * lineHeight + 16))
         case .recording: return CGSize(width: 120, height: 36)
-        case .transcribing, .done: return CGSize(width: 150, height: 36)
+        case .transcribing: return CGSize(width: 150, height: 36)
+        case .done: return CGSize(width: message == nil ? 150 : 250, height: 36)
         case .failed: return CGSize(width: message == nil ? 150 : 260, height: 36)
         }
     }
@@ -124,7 +125,8 @@ struct FloatingHUDView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white)
         case .done:
-            Text("Done")
+            Text(model.message ?? "Done")
+                .lineLimit(1)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white)
         case .failed:
