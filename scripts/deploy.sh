@@ -6,6 +6,7 @@ cd "$ROOT"
 
 APP_NAME="Nodio"
 CASK="nodio"
+APP_REPO="its-ash/nodio"
 TAP_REPO="its-ash/homebrew-tap"
 PLIST="VoxType/Info.plist"
 APP="$ROOT/build/Nodio.app"
@@ -68,6 +69,9 @@ else
   echo "==> Version: $TARGET"
 fi
 
+echo "==> Running tests"
+swift test
+
 echo "==> Building release $APP_NAME"
 make --no-print-directory build CONFIG=release
 
@@ -116,6 +120,12 @@ gh release create "nodio-v$TARGET" "$DMG" \
   -R "$TAP_REPO" \
   --title "$APP_NAME $TARGET" \
   --notes "$NOTES"
+
+gh release create "v$TARGET" "$DMG" \
+  -R "$APP_REPO" \
+  --title "$APP_NAME $TARGET" \
+  --notes "$NOTES" \
+  --latest
 
 (
   cd "$TAP"
